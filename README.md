@@ -12,7 +12,7 @@ A gRPC service that streams **freshly measured quantum noise** from Crypta Labs 
 - **The QPI layer** — per-source frozen statistical fingerprints, baseline-referenced integration statistics, a purity/integrity taxonomy on every draw, and a background cross-device coherence monitor. See [The QPI layer](#the-qpi-layer-purity-integrity-and-integrated-draws).
 - **Low latency and efficient on the wire** — gRPC over HTTP/2; optional UNIX-domain-socket binding for co-located clients.
 - **Per-request provenance** — responses carry `device_id` and a measurement timestamp so samples can be attributed and reproduced in datasets.
-- **Selectable post-processing** — `raw` (zero post-processing), `sha256`, or `raw_samples`, globally or per device.
+- **Raw device mode** — `raw` (Crypta Labs mode 1, the default) or `raw_samples`, globally or per device. The card's own whitening mode is not offered; conditioning is chosen per request (AES-128, below).
 - **Device failover** — automatic fallback across configured devices.
 - **API key management** — per-key rate limits, daily byte caps, and per-request byte caps, tracked in SQLite; managed via `qbert0g keys`.
 - **Mock device type** — run the full server without hardware (`os.urandom`, loudly labelled NOT quantum) for development and CI.
@@ -149,27 +149,35 @@ the **same id namespace** (API keys bind to any of them):
   XOR decimation). Typical arms: `qq-match` (xnor of two quantum cards),
   `qp-match` (quantum vs fitted control), `pp-match` (control vs control).
 
-### Raw or hashed, per request
+### Raw or AES-128, per request
 
 The daemon measures and serves **raw** bytes. A byte-path caller that needs
-uniform bytes can ask for `hash_truncate` on a single request by adding gRPC
-metadata (enabled by `conditioning.allow_request: true`):
+uniform bytes can ask for `aes128` on a single request by adding gRPC
+metadata (enabled by `conditioning.allow_request: true`, the default):
 
 | Metadata key | Meaning | Default |
 |---|---|---|
-| `qr-conditioning` | `raw` or `hash_truncate` | `raw` |
-| `qr-conditioning-hash` | `sha256`, `sha512`, `sha3_256`, `blake2b` | `sha256` |
-| `qr-conditioning-in-bytes` | raw bytes hashed per digest | 128 |
-| `qr-conditioning-keep-bytes` | leading digest bytes kept | 16 |
+| `qr-conditioning` | `raw` or `aes128` | `raw` |
+| `qr-conditioning-key` | the AES-128 key, 32 hex characters (public) | `00000000000000000000000000000000` |
+| `qr-conditioning-discard-bits` | bits discarded per 16-byte block: 64, 72, ..., 120 | 80 |
 
-The raw read is cut into `in_bytes` blocks; each block is hashed on its own
-and only the first `keep_bytes` of its digest are served. At least half of
-every digest is always discarded and every block holds at least twice the
-bytes it yields; those two rules are fixed. The server echoes what it applied
-in the `qr-conditioning-applied` initial-metadata key and records the
-parameters and the raw block's sha256 in provenance. PurityService draws
-refuse conditioning. `scripts/conditioning_check.py dump.bin` shows what a
-raw dump looks like to a byte-mean z-score sampler under each mode.
+As in the ANU QRNG extractor, without its chaining, key renewal or secret:
+the raw read is cut into 16-byte blocks, each block is encrypted on its own
+with AES-128 under one fixed key, and only the first `(128 - discard)` bits
+of each result are served (48 bits, 6 bytes, at the default: a 4,800-byte
+request reads 12,800 raw bytes). At least half of every block is always
+discarded; that rule is fixed. The key is a published setting, so anyone
+holding the raw block can compute the served bytes again. The server echoes
+what it applied (`aes128;<key>;<bits>`) in the `qr-conditioning-applied`
+initial-metadata key and records the key, the bits discarded and the sha256
+of the raw block and of the served bytes in provenance. PurityService draws
+refuse conditioning. The discard was sized for device mode 1
+(`post_processing: raw`); `raw_samples` is accepted, not refused.
+
+`scripts/conditioning_check.py replay provenance.jsonl` replays a conditioned
+read from its record (a control from the record alone, a card with
+`--dump`); `scripts/conditioning_check.py stats dump.bin` shows what a raw
+dump looks like to a byte-mean z-score sampler, raw and through AES.
 
 Serving rules: `device_id` in responses carries the **profile id**; byte
 caps/rate limits count **served** bytes (raw input consumption is a
@@ -335,7 +343,7 @@ limits:
   max_bytes_per_day: 104857600
   rate_limit_per_minute: 200
 post_processing:
-  mode: raw                    # raw | sha256 | raw_samples
+  mode: raw                    # raw | raw_samples
 freshness:
   flush_device_buffer: true    # flush serial RX buffer before EVERY read
   emit_generation_timestamp: true

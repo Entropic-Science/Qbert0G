@@ -1,40 +1,145 @@
 #!/usr/bin/env python
-"""Offline: what does a raw dump look like to a z-score sampler, per mode?
+"""Offline: replay a conditioned read from its provenance record, or look at a dump.
 
 NOT part of the server import graph — a standalone analysis tool.
 
-Takes a raw device dump and reports, for each conditioning mode, the
-statistics of the per-block draw a byte-mean z-score consumer computes
-(``z = (mean - 127.5) / (sd_uniform / sqrt(n))``, ``u = Phi(z)``):
+``replay`` — the proof that a served AES read is what the record says it is
+(acceptance 2). It takes one provenance record (a line of the provenance
+JSONL), rebuilds the raw block the server read, checks its sha256 against
+``conditioning.raw_sha256``, applies the normative ``aes128_truncate`` with
+the recorded (public) key and bits discarded, and compares the sha256 of the
+result with ``conditioning.served_sha256``.
 
-- ``raw``            — the dump as measured;
-- ``hash_truncate``  — the dump through the normative transform in
-  ``qbert0g.profiles`` with the given parameters;
-- ``resample``       — (with ``--resample-seed``) seeded-PRNG-chosen
-  windows of the dump, the ``prng_resample`` control's view of it.
+- a PRNG control's raw block is regenerated from the record alone
+  (``prng_uniform``), plus ``--model`` (``prng_markov``) or ``--pool``
+  (``prng_resample``);
+- a card's raw block comes from a recorded dump of that read (``--dump``,
+  optionally at ``--offset``).
 
-A diagnostic for humans choosing parameters. It is NOT a pass criterion
-for served output (AGENTS.md invariant 8): matched controls are
-legitimately non-uniform.
+``stats`` — what a raw dump looks like to a byte-mean z-score consumer
+(``z = (mean - 127.5) / (sd_uniform / sqrt(n))``, ``u = Phi(z)``), raw and
+through ``aes128`` with the given key and bits discarded, and optionally
+through the ``prng_resample`` control's windows. A diagnostic for humans;
+NOT a pass criterion for served output (AGENTS.md invariant 8).
 
 Usage:
-    python scripts/conditioning_check.py dump.bin
-    python scripts/conditioning_check.py dump.bin --hash sha512 --in-bytes 256 --keep-bytes 32
+    python scripts/conditioning_check.py replay provenance.jsonl --line -1
+    python scripts/conditioning_check.py replay provenance.jsonl --sequence-id 42 --dump read.bin
+    python scripts/conditioning_check.py stats dump.bin --discard-bits 80
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
 
-from qbert0g.controls import resample_window_offset
-from qbert0g.profiles import hash_truncate, hash_truncate_bytes_needed
+from qbert0g.config import DEFAULT_DISCARD_BITS, DEFAULT_KEY, normalize_key
+from qbert0g.controls import (
+    markov_stream_bytes,
+    resample_window_bytes,
+    resample_window_offset,
+    uniform_stream_bytes,
+)
+from qbert0g.profiles import aes128_raw_bytes_needed, aes128_truncate
 
 FAIR_MEAN = 127.5
 FAIR_SD = math.sqrt((256**2 - 1) / 12)  # discrete uniform on 0..255
+
+
+class ReplayError(ValueError):
+    """The record cannot be replayed with what was given."""
+
+
+# ── replay ───────────────────────────────────────────────────────────────
+
+
+def load_record(path: Path, line: int | None = None, sequence_id: int | None = None) -> dict:
+    """One provenance record: by line index (default the last) or by sequence id."""
+    records = [
+        json.loads(text)
+        for text in path.read_text(encoding="utf-8").splitlines()
+        if text.strip()
+    ]
+    if not records:
+        raise ReplayError(f"{path}: no records")
+    if sequence_id is not None:
+        matches = [r for r in records if r.get("sequence_id") == sequence_id]
+        if not matches:
+            raise ReplayError(f"{path}: no record with sequence_id {sequence_id}")
+        return matches[-1]
+    return records[-1 if line is None else line]
+
+
+def raw_block(
+    record: dict,
+    *,
+    dump: bytes | None = None,
+    offset: int = 0,
+    pool: str | None = None,
+    model: str | None = None,
+) -> bytes:
+    """The raw block the server read for *record*, rebuilt or taken from a dump."""
+    inputs = record.get("inputs") or []
+    if len(inputs) != 1:
+        raise ReplayError("only single-input reads (a card or a control) can be replayed")
+    fact = inputs[0]
+    n = int(fact["raw_bytes"])
+    if fact.get("kind") == "prng":
+        seed = int(str(fact["seed"]), 16)
+        stream_offset = int(fact["stream_offset_bytes"])
+        if "pool_sha256" in fact:
+            if pool is None:
+                raise ReplayError("a prng_resample record needs --pool")
+            return resample_window_bytes(pool, seed, int(fact["draw_index"]), n)
+        if "model_sha256" in fact:
+            if model is None:
+                raise ReplayError("a prng_markov record needs --model")
+            return markov_stream_bytes(model, seed, stream_offset, n)
+        return uniform_stream_bytes(seed, stream_offset, n)
+    if dump is None:
+        raise ReplayError(f"a card read ({fact.get('id')!r}) needs --dump of the raw block")
+    block = dump[offset : offset + n]
+    if len(block) != n:
+        raise ReplayError(f"dump holds {len(block)} bytes at offset {offset}, record needs {n}")
+    return block
+
+
+def replay(record: dict, raw: bytes) -> dict:
+    """Re-apply the recorded conditioning to *raw*; report what matches.
+
+    Returns ``{"canonical", "raw_ok", "served_ok", "served"}``. Raises
+    :class:`ReplayError` for a record that carries no AES conditioning.
+    """
+    cond = record.get("conditioning")
+    if not cond:
+        raise ReplayError("the record carries no conditioning (a raw read serves the raw block)")
+    if cond.get("mode") != "aes128":
+        raise ReplayError(f"cannot replay conditioning mode {cond.get('mode')!r}")
+    key = normalize_key(cond["key"])
+    discard_bits = int(cond["discard_bits"])
+    served_bytes = int(record["served_bytes"])
+    need = aes128_raw_bytes_needed(served_bytes, discard_bits)
+    if need != len(raw):
+        raise ReplayError(
+            f"raw block is {len(raw)} bytes; aes128 at {discard_bits} bits discarded "
+            f"reads {need} for {served_bytes} served"
+        )
+    served = aes128_truncate(raw, served_bytes, bytes.fromhex(key), discard_bits)
+    return {
+        "canonical": f"aes128;{key};{discard_bits}",
+        "raw_ok": hashlib.sha256(raw).hexdigest() == cond["raw_sha256"],
+        "served_ok": hashlib.sha256(served).hexdigest() == cond["served_sha256"],
+        "served": served,
+    }
+
+
+# ── stats ────────────────────────────────────────────────────────────────
 
 
 def block_draws(data: bytes, block_bytes: int) -> tuple[np.ndarray, np.ndarray]:
@@ -84,29 +189,32 @@ def resampled(data: bytes, seed: int, block_bytes: int, draws: int) -> bytes:
     return bytes(out)
 
 
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("dump", type=Path)
-    parser.add_argument("--block-bytes", type=int, default=10_000, help="bytes per draw")
-    parser.add_argument("--hash", default="sha256")
-    parser.add_argument("--in-bytes", type=int, default=128)
-    parser.add_argument("--keep-bytes", type=int, default=16)
-    parser.add_argument("--resample-seed", help="128-bit hex seed; adds the resample row")
-    args = parser.parse_args(argv)
+# ── cli ──────────────────────────────────────────────────────────────────
 
+
+def _replay_main(args: argparse.Namespace) -> int:
+    record = load_record(args.provenance, line=args.line, sequence_id=args.sequence_id)
+    dump = args.dump.read_bytes() if args.dump else None
+    raw = raw_block(record, dump=dump, offset=args.offset, pool=args.pool, model=args.model)
+    result = replay(record, raw)
+    raw_verdict = "MATCH" if result["raw_ok"] else "MISMATCH"
+    served_verdict = "MATCH" if result["served_ok"] else "MISMATCH"
+    print(f"conditioning   {result['canonical']}")
+    print(f"raw block      {len(raw)} bytes, sha256 {raw_verdict}")
+    print(f"served bytes   {len(result['served'])} bytes, sha256 {served_verdict}")
+    return 0 if result["raw_ok"] and result["served_ok"] else 1
+
+
+def _stats_main(args: argparse.Namespace) -> int:
     raw = args.dump.read_bytes()
-    rows = [summarize("raw", raw, args.block_bytes)]
-
-    out_bytes = (len(raw) // args.in_bytes) * args.keep_bytes
-    need = hash_truncate_bytes_needed(out_bytes, args.in_bytes, args.keep_bytes)
-    hashed = hash_truncate(raw[:need], out_bytes, args.hash, args.in_bytes, args.keep_bytes)
-    rows.append(
-        summarize(
-            f"hash_truncate;{args.hash};{args.in_bytes};{args.keep_bytes}",
-            hashed,
-            args.block_bytes,
-        )
-    )
+    key = normalize_key(args.key)
+    kept = (128 - args.discard_bits) // 8
+    out_bytes = (len(raw) // 16) * kept
+    conditioned = aes128_truncate(raw, out_bytes, bytes.fromhex(key), args.discard_bits)
+    rows = [
+        summarize("raw", raw, args.block_bytes),
+        summarize(f"aes128;{key};{args.discard_bits}", conditioned, args.block_bytes),
+    ]
     if args.resample_seed:
         draws = len(raw) // args.block_bytes
         rows.append(
@@ -116,14 +224,40 @@ def main(argv: list[str] | None = None) -> None:
                 args.block_bytes,
             )
         )
+    for name in rows[0]:
+        cells = [f"{r[name]:.4f}" if isinstance(r[name], float) else str(r[name]) for r in rows]
+        print(f"{name:>14}  " + "  ".join(f"{c:>48}" for c in cells))
+    return 0
 
-    keys = list(rows[0])
-    for key in keys:
-        cells = [
-            f"{row[key]:.4f}" if isinstance(row[key], float) else str(row[key]) for row in rows
-        ]
-        print(f"{key:>14}  " + "  ".join(f"{c:>32}" for c in cells))
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    rp = sub.add_parser("replay", help="replay one conditioned read from provenance")
+    rp.add_argument("provenance", type=Path, help="provenance JSONL file")
+    which = rp.add_mutually_exclusive_group()
+    which.add_argument("--line", type=int, help="record index (default: the last)")
+    which.add_argument("--sequence-id", type=int)
+    rp.add_argument("--dump", type=Path, help="raw bytes of a card read")
+    rp.add_argument("--offset", type=int, default=0, help="offset of the read in --dump")
+    rp.add_argument("--pool", help="pool file of a prng_resample control")
+    rp.add_argument("--model", help="npz model of a prng_markov control")
+
+    st = sub.add_parser("stats", help="z/u statistics of a dump, raw and through aes128")
+    st.add_argument("dump", type=Path)
+    st.add_argument("--block-bytes", type=int, default=4_800, help="bytes per draw")
+    st.add_argument("--key", default=DEFAULT_KEY)
+    st.add_argument("--discard-bits", type=int, default=DEFAULT_DISCARD_BITS)
+    st.add_argument("--resample-seed", help="128-bit hex seed; adds the resample row")
+
+    args = parser.parse_args(argv)
+    try:
+        return _replay_main(args) if args.command == "replay" else _stats_main(args)
+    except ValueError as exc:  # ReplayError, a bad key or discard
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

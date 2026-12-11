@@ -235,3 +235,56 @@ class TestFreshnessConfig:
             assert reply.generation_timestamp_ns == 0
         finally:
             await srv.stop(grace=0.5)
+
+
+class TestDrawContextFields:
+    """Fields 3-10 / 5-17 of entropy_service.proto exist; this release leaves them unset."""
+
+    def test_request_fields(self):
+        names = {f.name: f.number for f in entropy_service_pb2.EntropyRequest.DESCRIPTOR.fields}
+        assert names == {
+            "bytes_needed": 1,
+            "sequence_id": 2,
+            "reply_id": 3,
+            "token_index": 4,
+            "seed": 5,
+            "has_seed": 6,
+            "request_class": 7,
+            "reference": 8,
+            "device": 9,
+            "end_of_reply": 10,
+        }
+
+    def test_response_fields(self):
+        names = {f.name: f.number for f in entropy_service_pb2.EntropyResponse.DESCRIPTOR.fields}
+        assert names == {
+            "data": 1,
+            "sequence_id": 2,
+            "generation_timestamp_ns": 3,
+            "device_id": 4,
+            "api_level": 5,
+            "keying": 6,
+            "ref_applied": 7,
+            "ref_stat": 8,
+            "ref_mean": 9,
+            "ref_se": 10,
+            "z_frozen": 11,
+            "z_sliding": 12,
+            "has_sliding": 13,
+            "ref_fingerprint_sha256": 14,
+            "ref_window_draws": 15,
+            "ref_window_fill": 16,
+            "ref_window_bytes": 17,
+        }
+
+    async def test_served_response_leaves_the_context_at_defaults(self, address):
+        async with grpc.aio.insecure_channel(address) as channel:
+            stub = entropy_service_pb2_grpc.EntropyServiceStub(channel)
+            response = await stub.GetEntropy(
+                entropy_service_pb2.EntropyRequest(
+                    bytes_needed=16, sequence_id=3, reply_id="r-1", token_index=7
+                ),
+                metadata=(("api-key", ADMIN_KEY),),
+            )
+        assert len(response.data) == 16 and response.sequence_id == 3
+        assert response.api_level == 0 and response.keying == "" and response.ref_applied == ""

@@ -4,6 +4,35 @@
 
 ### Changed
 
+- **Conditioning is AES-128, as in the ANU QRNG; the hashes are retired.**
+  Mode `aes128` encrypts every 16-byte raw block on its own with AES-128
+  under one public key and serves the first `(128 - discard_bits) / 8` bytes
+  of each result. Defaults: key `00000000000000000000000000000000`, 80 bits
+  discarded (48 served). No chaining, no counter, no key renewal, no secret;
+  the discard is whole bytes between 64 and 120 (the half rule, fixed in
+  code). Request metadata: `qr-conditioning: aes128`, optional
+  `qr-conditioning-key` and `qr-conditioning-discard-bits`; the echo is
+  `aes128;<key>;<bits>`. New `conditioning:` keys `modes`, `default_key`,
+  `default_discard_bits`, `discard_bits`, `keys`; `allow_request` now
+  defaults to `true`. The provenance fact adds `key`, `discard_bits` and
+  `served_sha256`. New dependency: `cryptography>=42`.
+- **Retired and refused:** `hash_truncate` with SHA-256, SHA-512, SHA3-256
+  and BLAKE2b; the headers `qr-conditioning-hash`, `qr-conditioning-in-bytes`
+  and `qr-conditioning-keep-bytes` (refused with `INVALID_ARGUMENT` and the
+  retirement message, never served raw in their place); the config keys
+  `hashes`, `default_hash`, `default_in_bytes`, `default_keep_bytes` and
+  `max_in_bytes` (the server does not start); and the device mode
+  `post_processing: sha256`, globally or on a device (the server does not
+  start). The purity label loses its branch for that device mode.
+- **`entropy_service.proto` gains the draw context** (request fields 3-10,
+  response fields 5-17: reply id, token index, control seed, request class,
+  raw reference, card pin, end of reply; api level, keying, reference
+  statistics). proto3 additions; this release leaves them at their defaults.
+- **`scripts/conditioning_check.py`** has two commands: `replay` replays a
+  conditioned read from its provenance record (a control from the record, a
+  card from a dump) and compares with `served_sha256`; `stats` is the former
+  dump diagnostic, now raw against AES.
+
 - **The provenance log is bounded.** New `provenance.max_bytes` (default
   256 MiB) and `provenance.keep_files` (default 3): when the next record
   would take the file past `max_bytes` it is rotated to `<path>.1` and the

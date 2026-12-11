@@ -15,10 +15,11 @@ Static derivation mapping (documented here, tested in
 tests/test_purity.py):
 
 - **devices** â€” origin ``quantum`` (``mock`` -> ``true_random``);
-  ``sha256`` post-processing anywhere in the path -> integrity
-  ``scrambled`` + processing ``uniform`` (cryptographic whitening
-  launders the raw statistics into uniformity); ``raw`` /
-  ``raw_samples`` / chardev DMA -> ``intact`` + ``raw``.
+  every device mode the config accepts (``raw`` / ``raw_samples`` /
+  chardev DMA) -> ``intact`` + ``raw``. The device's own whitening mode
+  was retired (refused at config load); request-selected conditioning
+  happens on the byte path, after the label, and PurityService draws
+  refuse it.
 - **controls** â€” ``pseudo``/``intact``/``raw`` (a seeded PRNG stream
   is served exactly as generated).
 - **profiles** â€” combined from input labels, worst-case on every axis:
@@ -171,10 +172,10 @@ def derive_static_label(
         if device_type is None:
             raise ValueError("derive_static_label: a device label needs device_type")
         origin = Origin.TRUE_RANDOM if device_type == "mock" else Origin.QUANTUM
-        if post_processing_mode == "sha256":
-            integrity, processing = Integrity.SCRAMBLED, Processing.UNIFORM
-        else:
-            integrity, processing = Integrity.INTACT, Processing.RAW
+        # Every device mode the config accepts (raw, raw_samples, chardev
+        # DMA) serves the measurement intact; the device's own whitening
+        # mode was retired and is refused at config load.
+        integrity, processing = Integrity.INTACT, Processing.RAW
         return EntropyLabel(
             origin=origin,
             integrity=integrity,

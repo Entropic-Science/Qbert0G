@@ -162,3 +162,49 @@ class TestProfileDescriptor:
     def test_apply_wrong_input_count_rejected(self):
         with pytest.raises(ValueError, match="input"):
             self._profile("xnor", ["a", "b"]).apply([b"\x00"], 1)
+
+
+# ── request-selected conditioning: the Conditioning value ────────────────
+
+
+class TestConditioningValue:
+    """``Conditioning`` is the one object the gate uses: canonical, sizes, apply, provenance."""
+
+    def test_raw_is_the_identity(self):
+        from qbert0g.profiles import RAW
+
+        assert RAW.is_raw and RAW.canonical() == "raw" and RAW.kept_bytes == 0
+        assert RAW.apply(b"abc", 3) == b"abc"
+        assert RAW.raw_bytes_needed(4800) == 4800
+
+    def test_default_canonical_sizes_and_apply(self):
+        from qbert0g.profiles import AES128_DEFAULT
+
+        assert AES128_DEFAULT.canonical() == "aes128;00000000000000000000000000000000;80"
+        assert AES128_DEFAULT.raw_bytes_needed(4800) == 12_800  # 800 blocks
+        block = bytes.fromhex("f34481ec3cc627bacd5dc3fb08f273e6")
+        assert AES128_DEFAULT.apply(block, 6).hex() == "0336763e966d"
+
+    def test_provenance_fact_carries_key_and_both_digests(self):
+        import hashlib
+
+        from qbert0g.profiles import Conditioning
+
+        c = Conditioning("aes128", bytes(range(16)), 88)
+        raw = bytes.fromhex("00112233445566778899aabbccddeeff")
+        served = c.apply(raw, 5)
+        assert served.hex() == "69c4e0d86a"  # FIPS-197 C.1, first 40 bits
+        assert c.provenance(raw, served) == {
+            "mode": "aes128",
+            "key": "000102030405060708090a0b0c0d0e0f",
+            "discard_bits": 88,
+            "raw_bytes": 16,
+            "raw_sha256": hashlib.sha256(raw).hexdigest(),
+            "served_sha256": hashlib.sha256(served).hexdigest(),
+        }
+
+    def test_retired_transform_is_gone(self):
+        import qbert0g.profiles as profiles
+
+        assert not hasattr(profiles, "hash_truncate")
+        assert not hasattr(profiles, "hash_truncate_bytes_needed")

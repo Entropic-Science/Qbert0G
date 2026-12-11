@@ -168,12 +168,27 @@ class TestLegacyMethodPath:
             await _call(source.close)
 
 
+def _sampler_conditioning_fields() -> set[str]:
+    import dataclasses
+
+    from qr_sampler.config.conditioning import Conditioning
+
+    return {f.name for f in dataclasses.fields(Conditioning)}
+
+
+def _sampler_speaks_aes128() -> bool:
+    return "discard_bits" in _sampler_conditioning_fields()
+
+
 class TestConditioningSeam:
-    """qr-sampler asks for hash_truncate; Qbert0G applies, echoes, records.
+    """qr-sampler asks for aes128; Qbert0G applies, echoes, records.
 
     The two repos each carry their half of the contract (metadata keys,
-    canonical echo string, the truncation rules); this is the only test
-    where the real client meets the real server.
+    canonical echo string, the half rule); this is the only test where
+    the real client meets the real server. The aes128 half runs once the
+    installed qr-sampler speaks it; until then the mixed-version row
+    (old client, new server) is checked instead: the retired request is
+    refused and the client surfaces unavailable, never raw bytes.
     """
 
     @pytest.fixture
@@ -185,7 +200,6 @@ class TestConditioningSeam:
         config = make_config(
             tmp_path,
             controls=[{"id": "prng-a", "type": "prng_uniform", "seed": SEED_A}],
-            conditioning={"allow_request": True},
         )
         srv = QbertServer(config)
         await srv.start()
@@ -196,17 +210,20 @@ class TestConditioningSeam:
             await srv.stop(grace=0.5)
 
     @pytest.mark.parametrize("mode", ["unary", "bidi_streaming"])
-    async def test_hashed_bytes_replay_from_provenance(self, cond_address, mode):
+    async def test_aes_bytes_replay_from_provenance(self, cond_address, mode):
+        if not _sampler_speaks_aes128():
+            pytest.skip("installed qr-sampler predates aes128 conditioning")
+        import hashlib
         import json
         from pathlib import Path
 
         from qr_sampler.config.conditioning import Conditioning
 
         from qbert0g.controls import uniform_stream_bytes
-        from qbert0g.profiles import hash_truncate
+        from qbert0g.profiles import aes128_truncate
 
         address, raw_key, config = cond_address
-        selection = Conditioning("hash_truncate", "sha256", 128, 16)
+        selection = Conditioning(mode="aes128", key="0" * 32, discard_bits=80)
         source = QuantumGrpcSource(
             QRSamplerConfig(
                 grpc_server_address=address,
@@ -216,31 +233,68 @@ class TestConditioningSeam:
             )
         )
         try:
-            data = await _call(source.get_random_bytes, 1000, selection)
+            data = await _call(source.get_random_bytes, 4800, selection)
         finally:
             await _call(source.close)
-        assert len(data) == 1000
+        assert len(data) == 4800
 
         record = json.loads(Path(config.provenance.path).read_text().splitlines()[-1])
         fact, cond = record["inputs"][0], record["conditioning"]
         assert fact["kind"] == "prng"
-        assert fact["raw_bytes"] == selection.raw_bytes_needed(1000) == 8064
+        assert fact["raw_bytes"] == selection.raw_bytes_needed(4800) == 12_800
         raw = uniform_stream_bytes(
             int(fact["seed"], 16), fact["stream_offset_bytes"], fact["raw_bytes"]
         )
-        assert hash_truncate(raw, 1000, cond["hash"], cond["in_bytes"], cond["keep_bytes"]) == data
+        replayed = aes128_truncate(raw, 4800, bytes.fromhex(cond["key"]), cond["discard_bits"])
+        assert replayed == data
+        assert hashlib.sha256(data).hexdigest() == cond["served_sha256"]
 
-    async def test_server_with_conditioning_off_never_yields_raw_as_hashed(self, address):
-        """Default server config refuses; the client surfaces unavailable."""
+    async def test_old_client_hash_request_is_refused_never_served(self, cond_address):
+        """Mixed versions: an old client's retired request gets no bytes at all."""
+        if "hash" not in _sampler_conditioning_fields():
+            pytest.skip("installed qr-sampler no longer sends the retired mode")
         from qr_sampler.config.conditioning import Conditioning
         from qr_sampler.exceptions import EntropyUnavailableError
 
-        source = _source(address, grpc_retry_count=0)
+        address, raw_key, _config = cond_address
+        source = QuantumGrpcSource(
+            QRSamplerConfig(
+                grpc_server_address=address,
+                grpc_api_key=raw_key,
+                fallback_mode="error",
+                grpc_retry_count=0,
+            )
+        )
         try:
             with pytest.raises(EntropyUnavailableError):
                 await _call(
                     source.get_random_bytes, 64, Conditioning("hash_truncate", "sha256", 128, 16)
                 )
+            assert len(await _call(source.get_random_bytes, 64)) == 64  # raw still works
+        finally:
+            await _call(source.close)
+
+    async def test_server_with_conditioning_off_never_yields_raw_as_aes(self, tmp_path):
+        """A server that refuses conditioning: the client surfaces unavailable."""
+        if not _sampler_speaks_aes128():
+            pytest.skip("installed qr-sampler predates aes128 conditioning")
+        from conftest import make_config
+        from qr_sampler.config.conditioning import Conditioning
+        from qr_sampler.exceptions import EntropyUnavailableError
+
+        from qbert0g.server import QbertServer
+
+        srv = QbertServer(make_config(tmp_path, conditioning={"allow_request": False}))
+        await srv.start()
+        source = _source(f"127.0.0.1:{srv.port}", grpc_retry_count=0)
+        try:
+            with pytest.raises(EntropyUnavailableError):
+                await _call(
+                    source.get_random_bytes,
+                    64,
+                    Conditioning(mode="aes128", key="0" * 32, discard_bits=80),
+                )
             assert len(await _call(source.get_random_bytes, 64)) == 64
         finally:
             await _call(source.close)
+            await srv.stop(grace=0.5)

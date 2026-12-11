@@ -53,8 +53,9 @@ them directly for the offline commands (`draws pull`, `coherence null`,
   windows of a frozen recorded device pool.
 - `profiles.py` — pure NORMATIVE transforms (`identity`, `xnor`, `parity`;
   bit order = numpy unpackbits/packbits, MSB first) + the `Profile`
-  descriptor, and the request-selected `hash_truncate` conditioning
-  (`Conditioning`, metadata parsing, the fixed truncation rules). No I/O.
+  descriptor, and the request-selected `aes128` conditioning
+  (`Conditioning`, `aes128_truncate`, metadata parsing, the half rule). No
+  I/O beyond the AES call (`cryptography`).
 - `sources.py` — `SourceRouter`: ONE id namespace over devices + controls +
   profiles; paired-read choreography (lexicographic lock order, alternating
   chunks, skew measurement); `ProvenanceLog` (append-only JSONL, one record
@@ -111,9 +112,12 @@ Load-bearing details:
    research contract** for qthought (raw noise, freshly measured, never
    pooled). Config guards (`allow_pooling: false`, unknown-key rejection)
    keep this auditable; don't weaken them. Raw is what every request gets
-   unless it asks otherwise: `hash_truncate` is selected per request in
-   gRPC metadata, never by a server default, and is always echoed
-   (`qr-conditioning-applied`) and recorded in provenance.
+   unless it asks otherwise: `aes128` is selected per request in gRPC
+   metadata, never by a server default, and is always echoed
+   (`qr-conditioning-applied`) and recorded in provenance. The device mode
+   stays `raw` (Crypta Labs mode 1); the card's own whitening mode is refused
+   at load. `raw_samples` is accepted, but the AES discard was sized for
+   mode 1.
 5. **Entropy locality is deployment policy, not code**: binding `0.0.0.0` is
    allowed but warned. qthought deployments bind loopback/UDS only.
 6. **Profiles never fail over.** An experiment arm's composition is fixed:
@@ -151,15 +155,23 @@ Load-bearing details:
     for ids in `integration.sources`. Success responses never carry `u`
     outside `(1e-10, 1 - 1e-10)`; `sequence_id` is echoed verbatim.
 
-13. **Hashing is always truncated, explicit and recorded.** `hash_truncate`
-    keeps at most half of every digest (`keep_bytes <= digest // 2`) and
-    reads at least twice what it yields (`in_bytes >= 2 * keep_bytes`);
-    both rules are code, not config. It never applies unless the request
-    asked for it, never to a PurityService draw (integrators are referenced
-    to the raw fingerprint), and it never changes a source's `kind` — a
-    hashed PRNG control is still `"prng"`. The provenance record carries
-    the parameters and the raw block's sha256, so replay is: regenerate or
-    load the raw block, re-apply, compare bytes.
+13. **Conditioning is AES-128 per block, truncated, explicit and recorded.**
+    `aes128` encrypts every 16-byte raw block on its own under one public
+    key (default zeros) and serves the first `(128 - discard_bits) / 8`
+    bytes of each result (default 80 bits discarded, 6 bytes served): no
+    chaining, no counter, no key renewal, no secret. The bits discarded are
+    whole bytes between 64 and 120 (`DISCARD_BITS_ALLOWED`) — code, not
+    config; the operator can only narrow them. The key is public: never
+    redacted, never in a secret store, echoed and recorded in full. It never
+    applies unless the request asked for it, never to a PurityService draw
+    (integrators are referenced to the raw fingerprint), and it never
+    changes a source's `kind` — a conditioned PRNG control is still
+    `"prng"`. The provenance record carries the mode, key, bits discarded,
+    the raw block's sha256 and `served_sha256`, so replay is: regenerate or
+    load the raw block, re-apply `aes128_truncate`, compare with
+    `served_sha256` (`scripts/conditioning_check.py replay`). Any other
+    conditioning is refused with the retirement message, never served raw
+    in its place.
 14. **A `prng_resample` pool is frozen and never fed from live reads.** The
     control serves windows of a file recorded before the run; it holds no
     rolling buffer. That is what keeps it a control (nothing measured at

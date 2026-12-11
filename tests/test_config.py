@@ -2,7 +2,7 @@
 
 import pytest
 
-from qbert0g.config import Config, ConfigError
+from qbert0g.config import POST_PROCESSING_RETIRED_MESSAGE, Config, ConfigError
 
 
 def _minimal(**overrides) -> dict:
@@ -25,8 +25,6 @@ class TestDefaults:
     def test_qcc_mode_mapping(self):
         config = Config.from_dict(_minimal(post_processing={"mode": "raw"}))
         assert config.qcc_mode_for(config.devices[0]) == 1
-        config = Config.from_dict(_minimal(post_processing={"mode": "sha256"}))
-        assert config.qcc_mode_for(config.devices[0]) == 0
         config = Config.from_dict(_minimal(post_processing={"mode": "raw_samples"}))
         assert config.qcc_mode_for(config.devices[0]) == 2
 
@@ -34,10 +32,24 @@ class TestDefaults:
         config = Config.from_dict(
             {
                 "post_processing": {"mode": "raw"},
-                "devices": [{"id": "d0", "type": "mock", "post_processing": "sha256"}],
+                "devices": [{"id": "d0", "type": "mock", "post_processing": "raw_samples"}],
             }
         )
-        assert config.qcc_mode_for(config.devices[0]) == 0
+        assert config.qcc_mode_for(config.devices[0]) == 2
+
+    def test_retired_sha256_device_mode_refused_globally(self):
+        with pytest.raises(ConfigError) as exc_info:
+            Config.from_dict(_minimal(post_processing={"mode": "sha256"}))
+        assert str(exc_info.value) == POST_PROCESSING_RETIRED_MESSAGE
+
+    def test_retired_sha256_device_mode_refused_on_a_device(self):
+        with pytest.raises(ConfigError, match=r"devices\[d0\]: post_processing: sha256 was"):
+            Config.from_dict(
+                {
+                    "post_processing": {"mode": "raw"},
+                    "devices": [{"id": "d0", "type": "mock", "post_processing": "sha256"}],
+                }
+            )
 
 
 class TestRejections:
@@ -482,21 +494,18 @@ class TestSharedQrServerConfig:
             ("prng_resample", "prng_resample"),
         ]
 
-    def test_conditioning_is_request_selected_with_truncating_defaults(self):
-        """Raw stays the device mode; hashing is a per-request choice."""
+    def test_conditioning_is_request_selected_with_aes_defaults(self):
+        """Raw stays the device mode; AES-128 is a per-request choice."""
         config = Config.from_dict(self._raw())
         assert config.post_processing_mode == "raw"
         cond = config.conditioning
         assert cond.allow_request is True
-        assert (cond.default_hash, cond.default_in_bytes, cond.default_keep_bytes) == (
-            "sha256",
-            128,
-            16,
-        )
-        # A 10,000-byte hashed request must fit the per-request raw cap.
-        assert 10_000 // cond.default_keep_bytes * cond.default_in_bytes <= (
-            config.limits.max_bytes_per_request
-        )
+        assert cond.modes == ("aes128",)
+        assert (cond.default_key, cond.default_discard_bits) == ("0" * 32, 80)
+        assert cond.keys == "any"
+        # A 10,000-byte conditioned request must fit the per-request raw cap
+        # (6 bytes kept per 16-byte block at the default).
+        assert config.limits.max_bytes_per_request >= -(-10_000 // 6) * 16
 
     def test_prng_study_controls_are_seeded_and_markov_has_model(self):
         """The qr-llm-research PRNG-vs-QRNG lanes (spec §3.3, FR-9).

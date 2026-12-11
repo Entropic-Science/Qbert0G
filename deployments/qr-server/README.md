@@ -76,18 +76,23 @@ script refuses to overwrite one. The pool does not follow later device drift,
 so re-record under a new name (and update `pool:`) between study runs. Until
 the pool exists, comment out the `prng_resample` control (and skip its key).
 
-## Per-request conditioning (`hash_truncate`)
+## Per-request conditioning (`aes128`)
 
-With `conditioning.allow_request: true` a byte-path caller may ask for hashed,
-truncated bytes instead of raw ones by sending `qr-conditioning:
-hash_truncate` (plus optional `qr-conditioning-hash`, `-in-bytes`,
-`-keep-bytes`) in its gRPC metadata. qr-sampler does this from its
-`qr_conditioning_*` request keys. Nothing changes for callers that send no
-header. To see what a raw dump looks like to a z-score sampler under each
-mode before choosing parameters:
+With `conditioning.allow_request: true` (the default) a byte-path caller may
+ask for AES-128 conditioned bytes instead of raw ones by sending
+`qr-conditioning: aes128` (plus optional `qr-conditioning-key` and
+`qr-conditioning-discard-bits`) in its gRPC metadata. Each 16-byte raw block
+is encrypted on its own under the public key (default zeros) and the first
+48 bits of each result are served (80 bits discarded by default; 64 to 120 in
+whole bytes). qr-sampler does this from its `qr_conditioning_*` request keys.
+Nothing changes for callers that send no header. The discard was sized for
+the cards' mode 1 (`post_processing: raw`). To replay a served read from its
+provenance record, or to see what a raw dump looks like to a z-score sampler
+under AES:
 
 ```bash
-python scripts/conditioning_check.py dump.bin --resample-seed 0x13198a2e03707344a4093822299f31d0
+python scripts/conditioning_check.py replay /var/lib/qbert0g/provenance.jsonl --line -1
+python scripts/conditioning_check.py stats dump.bin --resample-seed 0x13198a2e03707344a4093822299f31d0
 ```
 
 ## `provenance.strict: true` — recommended for study runs

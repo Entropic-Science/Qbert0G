@@ -72,13 +72,13 @@ class RequestGate:
     accounting apply to SERVED bytes; raw input consumption of profiles
     is a provenance fact, not a limits fact.
 
-    Per-request conditioning (``hash_truncate``, selected in request
-    metadata — see profiles.py) is resolved HERE, in the same single
-    path: the gate reads the raw bytes the transform needs, applies it,
-    and records the parameters plus the raw block's sha256 in the one
-    provenance record. The per-request byte cap is then checked against
-    the RAW bytes read (it bounds what one request may pull off a
-    device); daily usage still counts served bytes.
+    Per-request conditioning (``aes128``, selected in request metadata —
+    see profiles.py) is resolved HERE, in the same single path: the gate
+    reads the raw bytes the transform needs, applies it, and records the
+    parameters (the public key included) plus the sha256 of the raw block
+    and of the served bytes in the one provenance record. The per-request
+    byte cap is then checked against the RAW bytes read (it bounds what one
+    request may pull off a device); daily usage still counts served bytes.
     """
 
     def __init__(self, config: Config, db: Database, router: SourceRouter) -> None:
@@ -251,7 +251,10 @@ class RequestGate:
         if not conditioning.is_raw:
             # Flat-merged like every other extra; absent on raw requests
             # so existing records keep their exact shape.
-            extras = {**(extras or {}), "conditioning": conditioning.provenance(read.data)}
+            extras = {
+                **(extras or {}),
+                "conditioning": conditioning.provenance(read.data, bytes(served)),
+            }
 
         try:
             self._router.record_provenance(
