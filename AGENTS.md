@@ -68,7 +68,15 @@ them directly for the offline commands (`draws pull`, `coherence null`,
   `sources watch` bitstream viewer, through the same paired-read path).
 - `fingerprint.py` — frozen per-source statistical baselines (QPI):
   `load_fingerprint(path) -> (Fingerprint, sha256)`, loud validation incl. a
-  neff-vs-ACF cross-check. Fitted offline by `scripts/fit_fingerprint.py`.
+  neff-vs-ACF cross-check. Version 2 files (`schema: 2`) serve referenced
+  raw draws. Fitted offline by `scripts/characterise.py` (version 2, with the
+  report) or `scripts/fit_fingerprint.py` (its thin entry point; version 1
+  from plain dumps).
+- `baseline.py` — the frozen and sliding references of a raw draw
+  (`BaselineTracker.observe`); imports `config` and `fingerprint` only, no
+  I/O. The offline scripts use it, so their numbers are the server's.
+  `docs/INSTRUMENT.md` describes the instrument; keep it in step with
+  `baseline.py`, `fingerprint.py` and the scripts.
 - `integrators.py` — pure integration statistics `integrate(name, raw, fp)
   -> IntegrationResult(z, u, aux)`; the name sets (`INTEGRATOR_TYPES` /
   `SERVE_INTEGRATORS` / `AUX_INTEGRATORS`) live in `config.py`.
@@ -140,7 +148,9 @@ Load-bearing details:
    and null pins run on synthetic/mock data at the transform level).
 9. **Fingerprints are frozen at load.** No runtime baseline adaptation — a
    drifting baseline absorbs exactly the sustained signal the integrators
-   exist to see. `load_fingerprint` refuses silently edited files (neff-vs-ACF
+   exist to see. The `sliding` reference of a raw draw is a separate,
+   request-selected window (`baseline.py`), never a change to the
+   fingerprint, and it is fed only by reads that were made anyway. `load_fingerprint` refuses silently edited files (neff-vs-ACF
    cross-check); re-characterization is an operator action between runs.
 10. **`coherence_valid` is never faked.** Monitor absent, disabled, stale
     (`max_age_s`), or never computed ⇒ `coherence_valid=false` on the draw —
@@ -205,9 +215,9 @@ Load-bearing details:
   provenance facts) and in `controls.regenerate`, and the type in
   `config.py:CONTROL_TYPES`. No state between draws: whatever regeneration
   needs goes in the provenance fact (see `SourceRouter._control_bytes`).
-- **New conditioning mode or hash**: mode name in
-  `config.py:CONDITIONING_MODES` (hash + digest size in
-  `CONDITIONING_HASHES`), pure function in `profiles.py`, branches in
+- **New conditioning mode** (for example `aes256`, a new name, never a
+  parameter of `aes128`): mode name in `config.py:CONDITIONING_MODES`, pure
+  function in `profiles.py`, branches in
   `Conditioning.raw_bytes_needed` / `apply` / `canonical`, validation in
   `validate_conditioning`, golden vectors + a provenance-replay test in
   `tests/test_conditioning.py`. The gate needs no change. Mirror the
@@ -243,6 +253,14 @@ Load-bearing details:
   (`pip install -e ../qr-sampler`) to run the full contract.
 
 ## Gotchas
+
+- Scripts under `scripts/` are not a package; tests load them by file path
+  (`importlib.util.spec_from_file_location`). Register the module in
+  `sys.modules` before `exec_module`, or a `@dataclass` in it fails to build.
+  A script must do nothing on import, and nothing a test runs may need the
+  box: `record_dump.record` and the `throughput_check` measuring functions
+  take their reader and their "generate at concurrency c" callables as
+  arguments, so tests pass fakes.
 
 - Generated `*_pb2*.py` files are committed and excluded from ruff; never
   hand-edit them.

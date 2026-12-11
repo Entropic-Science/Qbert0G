@@ -32,7 +32,8 @@ auth:
 # block against the key's limits, so draw-serving keys need
 # max_bytes_per_request >= integration.block_bytes (2097152 at the
 # default) — raise it here or per key; the 16384 default below refuses
-# default-size draws.
+# default-size draws. 16384 does hold the 12,800 raw bytes of a standard
+# conditioned draw (4,800 bytes served under aes128 at 80 bits discarded).
 limits:
   max_bytes_per_request: 16384
   max_bytes_per_day: 104857600   # 100 MB
@@ -203,6 +204,22 @@ profiles:
 #     devices: ["dragonfly-0", "dragonfly-1"]   # order is preference
 #     active_window_s: 5.0                      # a reply drawn within this is active
 #     affinity_ttl_s: 21600                     # a binding outlives its last draw this long
+
+# ── The raw instrument: frozen and sliding references ────────────────────────
+# A raw request may ask `reference: frozen` (the card's version 2 fingerprint)
+# or `sliding` (a causal window over the card's own last W reads) instead of
+# the ideal byte. Every raw read of a tracked source feeds its window; nothing
+# is read for the window's sake. Every id in `sources` needs a VERSION 2
+# fingerprint (scripts/characterise.py) or the server does not start. Take
+# W and the age bound from the characterisation report (its recommended
+# window, at the card's real feed rate). See docs/INSTRUMENT.md.
+#   A frozen baseline sees a sustained push, and it also reads the card's
+#   drift as a push. A sliding baseline removes drift, and with it any push
+#   that lasts longer than the window.
+# reference:
+#   window_draws: 4096          # W
+#   window_max_age_s: 3600
+#   sources: ["dragonfly-0", "dragonfly-1"]
 
 profiles_defaults:
   chunk_bytes: 4096               # alternating paired-read chunk size

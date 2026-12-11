@@ -64,6 +64,9 @@ auth:
 # explicit requests. rate_limit_per_minute must be high: the default
 # 200 exhausts instantly under the always-on qthought loop + owui traffic
 # and would flip callers to labelled fallback.
+# The service default of 16,384 bytes per request would already hold the
+# 12,800 raw bytes of a standard conditioned draw (4,800 bytes served under
+# aes128 at 80 bits discarded); the 2 MiB here is for PurityService blocks.
 limits:
   max_bytes_per_request: 2097152     # 2 MiB — headroom above the 100 KiB block
   max_bytes_per_day: 107374182400    # 100 GiB
@@ -207,8 +210,17 @@ integration:
 # read for the window's sake. W and the age bound are server settings, never
 # chosen per request. Every id in `sources` needs a VERSION 2 fingerprint
 # (byte_acf, byte_neff_factor, draw_sd, block_min_entropy_bits, device_mode),
-# or the server does not start. Empty until the cards are characterised; then
+# or the server does not start. Empty until the cards are characterised
+# (docs/INSTRUMENT.md section 6: scripts/record_dump.py for a day, then
+# scripts/characterise.py, then scripts/instrument_check.py); then point each
+# card's `fingerprint:` at its version 2 file, set W and the age bound from
+# the report's recommended window, and
 #   sources: ["dragonfly-0", "dragonfly-1"]
+# The coherence monitor reads each card once a second; a W above
+# window_max_age_s reads per card needs other traffic to ever fill.
+#   A frozen baseline sees a sustained push, and it also reads the card's
+#   drift as a push. A sliding baseline removes drift, and with it any push
+#   that lasts longer than the window.
 reference:
   window_draws: 4096          # W
   window_max_age_s: 3600

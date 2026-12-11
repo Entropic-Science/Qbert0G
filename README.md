@@ -181,6 +181,25 @@ read from its record (a control from the record alone, a card with
 `--dump`); `scripts/conditioning_check.py stats dump.bin` shows what a raw
 dump looks like to a byte-mean z-score sampler, raw and through AES.
 
+### The raw instrument: references, characterisation, throughput
+
+A raw request may name a **reference** of the card's own instead of the
+ideal byte: `frozen` (the card's characterised version 2 fingerprint) or
+`sliding` (a causal window over the card's own recent reads). The server
+computes both for every raw read of a tracked card (`reference:` in config)
+and records them. Everything about the instrument (the statistic, the three
+references and what each can and cannot see, the window and how `W` is
+chosen, characterising a card and when to do it again, what is recorded) is
+in [`docs/INSTRUMENT.md`](docs/INSTRUMENT.md). The tools, all run on the box:
+
+| Script | Does |
+|---|---|
+| `scripts/record_dump.py` | raw dumps of one card through the running daemon, with a JSONL manifest (UTC time, offset, length, SHA-256 per segment) |
+| `scripts/characterise.py` | from a manifest: the version 2 fingerprint and `report.md` / `report.json` (histogram, correlations, min-entropy, the draw statistic at 4,800 and 12,800 bytes, uniformity of `u` under AES / frozen / sliding, Allan deviation, the recommended window, when a frozen baseline is stale, identity) |
+| `scripts/fit_fingerprint.py` | thin entry point: `--manifest` runs `characterise.py`; plain dumps still give a version 1 fingerprint |
+| `scripts/instrument_check.py` | the instrument's positive control: a known bend, predicted against observed shift under frozen and sliding |
+| `scripts/throughput_check.py` | do the cards limit the engine? cards against the uniform PRNG control at rising concurrency, and the largest draw size that passes; writes `throughput_<UTC>.json` |
+
 Serving rules: `device_id` in responses carries the **profile id**; byte
 caps/rate limits count **served** bytes (raw input consumption is a
 provenance fact); **profiles never fail over** — an unavailable input fails
@@ -394,14 +413,17 @@ Qbert0G/
 │   ├── controls.py      # seeded PRNG control sources (NOT quantum)
 │   ├── profiles.py      # deterministic transforms (identity/xnor/parity)
 │   ├── sources.py       # SourceRouter: one id namespace + provenance JSONL
-│   ├── fingerprint.py   # frozen per-source statistical baselines (QPI)
+│   ├── fingerprint.py   # frozen per-source statistical baselines (QPI, version 1 and 2)
+│   ├── baseline.py      # frozen and sliding references of a raw draw (the window)
 │   ├── integrators.py   # integration statistics: raw block -> (z, u, aux)
 │   ├── purity.py        # purity taxonomy + canonical labels
 │   ├── coherence.py     # block correlation + background CoherenceMonitor
 │   ├── gate.py          # shared request pipeline (auth, limits, measure)
 │   ├── server.py        # all three gRPC servicers + QbertServer lifecycle
 │   └── proto/           # qrng + entropy_service + purity_service protos & stubs
-├── scripts/             # fit_markov.py, fit_fingerprint.py (offline fitting)
+├── scripts/             # record_dump, characterise, instrument_check, throughput_check,
+│                        # fit_fingerprint, fit_markov, record_pool, conditioning_check
+├── docs/INSTRUMENT.md   # the raw instrument: statistic, references, window, characterisation
 ├── tests/               # config, devices, server, QPI, qr-sampler seam
 ├── examples/client.py   # byte protocols, runnable
 └── config.yaml.example  # annotated canonical config

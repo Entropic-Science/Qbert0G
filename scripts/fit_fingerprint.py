@@ -1,26 +1,28 @@
 #!/usr/bin/env python
-"""Fit a per-source statistical fingerprint JSON from raw QRNG dumps.
+"""Fit a per-source fingerprint: a thin entry point to ``characterise.py``.
 
-NOT part of the server import graph — a standalone fitting tool
-(the fit_markov.py convention). Input: one or more raw ``.bin`` dumps
-from the source to characterize. Output: the fingerprint JSON consumed
-by ``qbert0g`` (config ``devices[].fingerprint`` / ``controls[].
-fingerprint``):
+NOT part of the server import graph. ``scripts/characterise.py`` is the
+characterisation tool (spec 5.7): from a dump manifest it writes the
+version 2 fingerprint a referenced raw draw needs, and the report. This
+script keeps the old instructions working:
 
-- ``ones_fraction``          P(bit = 1) over all dump bits
-- ``byte_mean`` / ``byte_std``  uint8 mean and population std
-- ``bit_acf``                bit autocorrelation at lags {1, 2, 3, 4, 8}
-- ``neff_factor``            1 / (1 + 2 * sum(rho_k))
-- provenance metadata        device id, firmware, session ref, dump
-  SHA-256 list, fit timestamp, quantum-fraction tier
+- ``fit_fingerprint.py --manifest M --out DIR ...`` runs ``characterise.py``
+  (every other option is passed through);
+- ``fit_fingerprint.py --device-id ID --out FILE dump1.bin [...]`` writes a
+  version 1 fingerprint from plain dumps, as before (PurityService draws):
+  ``ones_fraction``, ``byte_mean`` / ``byte_std``, ``bit_acf`` at lags
+  {1, 2, 3, 4, 8}, ``neff_factor = 1 / (1 + 2 * sum(rho_k))`` and the
+  provenance metadata. The arithmetic is ``characterise.fit_v1``.
 
-ACF is never computed across dump boundaries (consecutive files are
-not consecutive measurements). Prints a side-by-side dump-vs-stored
-comparison so a human can eyeball the fit before signing it off.
+ACF is never computed across dump boundaries. Prints a side-by-side
+dump-vs-stored comparison so a human can eyeball the fit before signing
+it off.
 
 Usage:
     python scripts/fit_fingerprint.py --device-id dragonfly-0 \\
         --out fingerprints/dragonfly-0_v1.json dump1.bin [dump2.bin ...]
+    python scripts/fit_fingerprint.py --manifest dumps/dragonfly-0.manifest.jsonl \\
+        --out characterisation/ --firmware 1.7
 """
 
 from __future__ import annotations
@@ -28,59 +30,21 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import importlib.util
 import json
+import sys
 from pathlib import Path
 
-import numpy as np
+_spec = importlib.util.spec_from_file_location(
+    "characterise", Path(__file__).resolve().parent / "characterise.py"
+)
+characterise = importlib.util.module_from_spec(_spec)
+sys.modules.setdefault("characterise", characterise)
+_spec.loader.exec_module(characterise)
 
-#: Fixed ACF lag set (bit lags) baked into every fingerprint.
-ACF_LAGS = (1, 2, 3, 4, 8)
-
-#: Quantum-fraction tiers (mirrors qbert0g.config.QF_TIERS; the script
-#: stays import-free of the server package on purpose).
+ACF_LAGS = characterise.ACF_LAGS
 QF_TIERS = ("99+", "98+", "95+", "90+", "unrated")
-
-
-def fit(dumps: list[bytes]) -> dict[str, object]:
-    """Compute the fingerprint statistics from raw dumps.
-
-    Bit ACF at lag k pools per-dump numerators/denominators (centered
-    on the global bit mean) so no lagged product crosses a dump
-    boundary: ``rho_k = sum_d <x_d[:-k], x_d[k:]> / sum_d <x_d, x_d>``.
-    """
-    arr = np.frombuffer(b"".join(dumps), dtype=np.uint8)
-    if arr.size == 0:
-        raise SystemExit("fit_fingerprint: dumps are empty")
-    all_bits = np.unpackbits(arr)
-    ones_fraction = float(all_bits.mean())
-
-    numerators = dict.fromkeys(ACF_LAGS, 0.0)
-    denominator = 0.0
-    for dump in dumps:
-        bits = np.unpackbits(np.frombuffer(dump, dtype=np.uint8)).astype(np.float64)
-        x = bits - ones_fraction
-        denominator += float(np.dot(x, x))
-        for lag in ACF_LAGS:
-            if len(x) > lag:
-                numerators[lag] += float(np.dot(x[:-lag], x[lag:]))
-    if denominator <= 0.0:
-        raise SystemExit("fit_fingerprint: degenerate dumps (zero bit variance)")
-    bit_acf = {lag: numerators[lag] / denominator for lag in ACF_LAGS}
-
-    acf_sum = sum(bit_acf.values())
-    neff_denominator = 1.0 + 2.0 * acf_sum
-    if neff_denominator <= 0.0:
-        raise SystemExit(
-            f"fit_fingerprint: bit ACF sum {acf_sum:.6f} leaves no positive effective "
-            "sample size (1 + 2*sum(rho) <= 0) — this fingerprint would be refused"
-        )
-    return {
-        "ones_fraction": ones_fraction,
-        "byte_mean": float(arr.mean()),
-        "byte_std": float(arr.std()),
-        "bit_acf": bit_acf,
-        "neff_factor": 1.0 / neff_denominator,
-    }
+fit = characterise.fit_v1
 
 
 def print_comparison(dump_stats: dict, stored: dict) -> None:
@@ -103,8 +67,13 @@ def print_comparison(dump_stats: dict, stored: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--manifest" in argv:
+        characterise.main(argv)
+        return
     parser = argparse.ArgumentParser(
-        description="Fit a per-source fingerprint JSON from raw QRNG dumps."
+        description="Fit a version 1 fingerprint JSON from raw QRNG dumps "
+        "(use --manifest for the version 2 characterisation)."
     )
     parser.add_argument("dumps", nargs="+", help="Raw .bin dump file(s)")
     parser.add_argument("--out", required=True, help="Output fingerprint JSON path")
@@ -119,8 +88,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    dump_paths = [Path(p) for p in args.dumps]
-    dumps = [p.read_bytes() for p in dump_paths]
+    dumps = [Path(p).read_bytes() for p in args.dumps]
     total = sum(len(d) for d in dumps)
     print(f"Fitting on {len(dumps)} dump(s), {total} bytes total.")
 

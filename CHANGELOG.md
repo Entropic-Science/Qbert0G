@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Added
+
+- **Characterisation, the instrument check and the throughput check**
+  (spec 5.7 and 11). `scripts/record_dump.py` takes raw dumps of one card
+  through the running daemon with a JSONL manifest (UTC time, offset, length,
+  SHA-256 per segment). `scripts/characterise.py` turns a manifest into the
+  version 2 fingerprint and a dated, versioned report: byte histogram, share
+  of ones, byte mean and spread, bit and byte correlations, two min-entropy
+  estimates of a 16-byte block, the draw statistic at 4,800 and 12,800 bytes,
+  the uniformity of `u` under AES, raw frozen and raw sliding, the Allan
+  deviation of the draw mean, the recommended window `W` and age bound, when a
+  frozen baseline is stale, and the identity of the run. Its reference
+  arithmetic is `qbert0g.baseline`'s. `scripts/fit_fingerprint.py` stays as a
+  thin entry point (`--manifest` runs the characterisation; plain dumps still
+  give a version 1 file). `scripts/instrument_check.py` bends a recorded or
+  synthetic stream by a known amount and fails when the shift under frozen or
+  sliding is outside its tolerance. `scripts/throughput_check.py` compares
+  the engine's tokens per second with entropy from the cards and from the
+  uniform PRNG control at rising concurrency, names the highest concurrency
+  and the largest draw size that pass, and writes `throughput_<UTC>.json`
+  (standard library HTTP only).
+- **`docs/INSTRUMENT.md`**: the one description of the raw instrument.
+
 ### Changed
 
 - **Two cards, one card per reply.** New `pools:` section; a pool id joins
