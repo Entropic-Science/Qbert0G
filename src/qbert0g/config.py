@@ -228,9 +228,11 @@ class DeviceConfig:
 class ControlConfig:
     """One seeded PRNG control source — pseudorandom, NOT quantum.
 
-    ``seed`` is a 128-bit hex literal (``0x`` + 32 digits), required so
-    every served block is regenerable offline from
-    ``(source_id, seed, stream_offset_bytes)``. ``model`` (npz path,
+    ``seed`` is a 128-bit hex literal (``0x`` + 32 digits), required: it
+    is the ``control_seed`` that keys a draw from the reply id (or a
+    nonce) when the request carries no seed of its own, so every served
+    block is regenerable offline from its provenance fact (see
+    :mod:`.controls`). ``model`` (npz path,
     ``prng_markov`` only) existence/validity is checked at control
     construction (server startup), not at config parse — the config
     must stay checkable on machines without the model file.

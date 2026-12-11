@@ -141,9 +141,11 @@ the **same id namespace** (API keys bind to any of them):
   (seeded-PRNG-chosen contiguous windows of a frozen recorded device pool,
   `scripts/record_pool.py` — the matched control for a raw stream that is
   not uniform, since a window keeps the card's byte distribution and its
-  within-block correlation). Seeds are required, so every served block is
-  regenerable offline from `(id, seed, stream_offset_bytes)` (for
-  `prng_resample`: `(pool, seed, draw_index, n)`).
+  within-block correlation). A control holds no state between draws: a
+  draw is a pure function of a key and the token's position, keyed by the
+  request's seed, by the control's seed and the reply id, or by a nonce
+  drawn for the request. Every served block is regenerable offline from
+  its provenance record (`scripts/conditioning_check.py replay`).
 - **Profiles** (`profiles:`) — named deterministic transforms over devices
   and/or controls: `identity`, `xnor` (agreement stream), `parity` (tapped
   XOR decimation). Typical arms: `qq-match` (xnor of two quantum cards),

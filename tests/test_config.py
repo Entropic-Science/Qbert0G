@@ -511,7 +511,7 @@ class TestSharedQrServerConfig:
         """The qr-llm-research PRNG-vs-QRNG lanes (spec §3.3, FR-9).
 
         Both controls carry an explicit 128-bit seed (offline regenerable
-        from (id, seed, stream_offset_bytes)); only prng_markov carries an
+        from the keying facts of the record); only prng_markov carries an
         npz model path (fit via scripts/fit_markov.py — an operator
         prerequisite at daemon start, not at config parse).
         """

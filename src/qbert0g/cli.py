@@ -475,7 +475,7 @@ def _run_coherence_null(args: argparse.Namespace) -> None:
         if entry.type != "prng_uniform":
             print(
                 f"Error: control {control_id!r} is {entry.type!r} — the null pair must "
-                "be prng_uniform (O(1)-seekable); markov regeneration is O(offset)",
+                "be prng_uniform",
                 file=sys.stderr,
             )
             raise SystemExit(2)
@@ -490,24 +490,26 @@ def _run_coherence_null(args: argparse.Namespace) -> None:
     import numpy as np  # deferred: numpy is heavy for --help
 
     from .coherence import CoherenceInvalidError, block_correlation
-    from .controls import make_control
+    from .controls import uniform_bytes
 
-    controls = {control_id: make_control(control_cfg[control_id]) for control_id in ids}
+    # Each side keys the generator with its control's seed; evaluation i
+    # reads position i, so the whole null is regenerable from the seeds.
+    keys = [control_cfg[control_id].seed_int for control_id in ids]
     pair_facts = [
         {
             "id": control_id,
             "type": "prng_uniform",
             "seed": control_cfg[control_id].seed,
-            "stream_offset_bytes_start": controls[control_id].stream_offset_bytes,
+            "generator": "philox;key=seed;counter=[0,0,0,evaluation]",
         }
         for control_id in ids
     ]
     need = cfg.blocks_per_side * cfg.block_bytes
     z_values: list[float] = []
     invalid = 0
-    for _ in range(evaluations):
-        side_a = controls[ids[0]].read(need)
-        side_b = controls[ids[1]].read(need)
+    for evaluation in range(evaluations):
+        side_a = uniform_bytes(keys[0], evaluation, need)
+        side_b = uniform_bytes(keys[1], evaluation, need)
         try:
             _r, _lag, z_c, _k_eff = block_correlation(
                 side_a,

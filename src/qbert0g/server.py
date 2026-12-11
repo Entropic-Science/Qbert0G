@@ -62,7 +62,7 @@ from .purity import (
     derive_static_label,
     resolve_request_bits,
 )
-from .sources import SourceRead, SourceRouter
+from .sources import DrawContext, SourceRead, SourceRouter
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,23 @@ async def _echo_conditioning(context: grpc.aio.ServicerContext, m: Measurement) 
         await context.send_initial_metadata(
             ((CONDITIONING_APPLIED_HEADER, m.conditioning_echo),)
         )
+
+
+#: ``EntropyResponse.api_level`` of this contract (spec 2.3); an older
+#: server leaves the field at 0.
+API_LEVEL = 2
+
+
+def draw_context(request: entropy_service_pb2.EntropyRequest) -> DrawContext:
+    """The draw context carried by an EntropyRequest (fields 3 to 9)."""
+    return DrawContext(
+        reply_id=request.reply_id,
+        token_index=request.token_index,
+        seed=request.seed if request.has_seed else None,
+        request_class=request.request_class or "interactive",
+        reference=request.reference,
+        device=request.device,
+    )
 
 
 class QuantumRNGServicer(qrng_pb2_grpc.QuantumRNGServicer):
@@ -114,16 +131,7 @@ class EntropyServicer(entropy_service_pb2_grpc.EntropyServiceServicer):
         request: entropy_service_pb2.EntropyRequest,
         context: grpc.aio.ServicerContext,
     ) -> entropy_service_pb2.EntropyResponse:
-        m = await self._gate.measure(
-            context, request.bytes_needed, protocol="qr_entropy", sequence_id=request.sequence_id
-        )
-        await _echo_conditioning(context, m)
-        return entropy_service_pb2.EntropyResponse(
-            data=m.data,
-            sequence_id=request.sequence_id,
-            generation_timestamp_ns=m.timestamp_ns,
-            device_id=m.device_id,
-        )
+        return await self._serve(request, context, echo=True)
 
     async def StreamEntropy(self, request_iterator, context: grpc.aio.ServicerContext):
         """Persistent bidirectional stream: one response per request.
@@ -135,23 +143,45 @@ class EntropyServicer(entropy_service_pb2_grpc.EntropyServiceServicer):
         """
         echoed = False
         async for request in request_iterator:
-            m = await self._gate.measure(
-                context,
-                request.bytes_needed,
-                protocol="qr_entropy",
-                sequence_id=request.sequence_id,
-            )
-            if not echoed:
-                # Conditioning comes from the stream's invocation metadata,
-                # so it is the same for every message: echo it once.
-                await _echo_conditioning(context, m)
+            # Conditioning comes from the stream's invocation metadata, so
+            # it is the same for every message: echo it once, on the first
+            # message that read bytes.
+            response = await self._serve(request, context, echo=not echoed)
+            if not request.end_of_reply:
                 echoed = True
-            yield entropy_service_pb2.EntropyResponse(
-                data=m.data,
-                sequence_id=request.sequence_id,
-                generation_timestamp_ns=m.timestamp_ns,
-                device_id=m.device_id,
+            yield response
+
+    async def _serve(
+        self,
+        request: entropy_service_pb2.EntropyRequest,
+        context: grpc.aio.ServicerContext,
+        *,
+        echo: bool,
+    ) -> entropy_service_pb2.EntropyResponse:
+        """One EntropyRequest: the draw context in, ``api_level`` 2 out."""
+        if request.end_of_reply:
+            # No read and no error: the message only ends the reply.
+            await self._gate.end_of_reply(context, request.reply_id)
+            return entropy_service_pb2.EntropyResponse(
+                sequence_id=request.sequence_id, api_level=API_LEVEL
             )
+        m = await self._gate.measure(
+            context,
+            request.bytes_needed,
+            protocol="qr_entropy",
+            sequence_id=request.sequence_id,
+            draw=draw_context(request),
+        )
+        if echo:
+            await _echo_conditioning(context, m)
+        return entropy_service_pb2.EntropyResponse(
+            data=m.data,
+            sequence_id=request.sequence_id,
+            generation_timestamp_ns=m.timestamp_ns,
+            device_id=m.device_id,
+            api_level=API_LEVEL,
+            keying=m.keying,
+        )
 
 
 @dataclass(frozen=True)

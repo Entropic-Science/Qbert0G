@@ -27,7 +27,29 @@
 - **`entropy_service.proto` gains the draw context** (request fields 3-10,
   response fields 5-17: reply id, token index, control seed, request class,
   raw reference, card pin, end of reply; api level, keying, reference
-  statistics). proto3 additions; this release leaves them at their defaults.
+  statistics). proto3 additions. Every `EntropyResponse` reports
+  `api_level = 2`; the gate reads the reply id, token index, seed, request
+  class, reference and card pin and passes them to the source router. A
+  request with `end_of_reply` is answered without a read, a record or an
+  error. An unknown `request_class` is refused with `INVALID_ARGUMENT`.
+- **PRNG controls are keyed and hold no state between draws.** A draw is
+  `Philox(key=key, counter=[0, 0, 0, position])` (the generator of
+  qr-sampler's `entropy/seeded.py`): `prng_uniform` serves its bytes,
+  `prng_resample` the pool window at an offset drawn from it, `prng_markov`
+  a chain started afresh on every draw. The key is the request's seed
+  (`keying: seed`, position = token index), or
+  `sha256(control_seed ‖ 0x00 ‖ reply_id)[:16]` (`reply`), or the same with
+  a per-request 128-bit nonce at position 0 (`nonce`, for callers that send
+  no context). A seed sent to a card or a profile is ignored and no
+  `keying` is returned. Bytes no longer depend on concurrency, arrival order
+  or a restart; the per-control locks are gone. Provenance: control facts
+  carry `keying`, `seed` or `control_seed`, `nonce`, `reply_id`,
+  `token_index`, `position`, `generator` (and `window_offset` /
+  `model_sha256`); every record carries `reply_id`, `token_index` and
+  `request_class`. `stream_offset_bytes` and `draw_index` are gone, and
+  `conditioning_check.py replay` refuses a record from before this change.
+  `coherence null` keys each side by its control seed at position
+  `evaluation`.
 - **`scripts/conditioning_check.py`** has two commands: `replay` replays a
   conditioned read from its provenance record (a control from the record, a
   card from a dump) and compares with `served_sha256`; `stats` is the former

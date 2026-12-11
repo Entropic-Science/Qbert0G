@@ -46,11 +46,15 @@ them directly for the offline commands (`draws pull`, `coherence null`,
   single pre-measurement seam for all device types. The SourceRouter seam
   (`acquire_for_profile` + `read_chunk_locked`) holds ONE device with a
   single request-start flush for chunked paired reads.
-- `controls.py` — seeded PRNG sources (`prng_uniform`, `prng_markov`,
-  `prng_resample`), loudly NOT quantum; every served block regenerable
-  offline from `(id, seed, stream_offset_bytes)` — for `prng_resample`
-  from `(pool, seed, draw_index, n)`: it serves PRNG-chosen contiguous
-  windows of a frozen recorded device pool.
+- `controls.py` — keyed PRNG sources (`prng_uniform`, `prng_markov`,
+  `prng_resample`), loudly NOT quantum and holding no state between
+  draws: one draw is a pure function of a key and a position through
+  `Philox(key=key, counter=[0, 0, 0, position])` (the generator of
+  qr-sampler's `entropy/seeded.py`). The key is the request's seed, or is
+  derived from the control seed and the reply id, or from a per-request
+  nonce (`keying_for`). Every served block is regenerable offline from its
+  provenance fact (`controls.regenerate`, plus the pool or the model file).
+  No lock: concurrent draws cannot change each other's bytes.
 - `profiles.py` — pure NORMATIVE transforms (`identity`, `xnor`, `parity`;
   bit order = numpy unpackbits/packbits, MSB first) + the `Profile`
   descriptor, and the request-selected `aes128` conditioning
@@ -196,11 +200,11 @@ Load-bearing details:
   in `Profile.apply`/`raw_bytes_needed` + param validation in
   `config._parse_profiles` if it takes params + golden-vector tests. The
   SourceRouter needs no changes unless the read choreography differs.
-- **New control type**: class in `controls.py` exposing `read(n)`,
-  `stream_offset_bytes`, `kind = "prng"` and a `config` attr; register in
-  `make_control` + `config.py:CONTROL_TYPES`. Keep it seeded and offline-
-  regenerable — record whatever facts regeneration needs in the provenance
-  fact (see `SourceRouter._control_bytes`).
+- **New control type**: a pure function of `(key, position, n)` in
+  `controls.py`, a branch in `Control.draw` (returning the type's extra
+  provenance facts) and in `controls.regenerate`, and the type in
+  `config.py:CONTROL_TYPES`. No state between draws: whatever regeneration
+  needs goes in the provenance fact (see `SourceRouter._control_bytes`).
 - **New conditioning mode or hash**: mode name in
   `config.py:CONDITIONING_MODES` (hash + digest size in
   `CONDITIONING_HASHES`), pure function in `profiles.py`, branches in

@@ -26,7 +26,15 @@ from .profiles import (
     ConditioningError,
     conditioning_from_metadata,
 )
-from .sources import ProvenanceWriteError, SourceRead, SourceRouter, SourceUnavailableError
+from .sources import (
+    NO_CONTEXT,
+    REQUEST_CLASSES,
+    DrawContext,
+    ProvenanceWriteError,
+    SourceRead,
+    SourceRouter,
+    SourceUnavailableError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +69,9 @@ class Measurement:
     #: request carried the conditioning header (the servicer echoes it in
     #: initial metadata); None for callers that sent nothing.
     conditioning_echo: str | None = None
+    #: How a control keyed the draw ("seed" | "reply" | "nonce"); "" when
+    #: a card or a profile served (a seed sent to either is ignored).
+    keying: str = ""
 
 
 class RequestGate:
@@ -96,6 +107,7 @@ class RequestGate:
         sequence_id: int | None = None,
         requested_source_id: str | None = None,
         provenance_extras: dict | Callable[[SourceRead], Awaitable[dict]] | None = None,
+        draw: DrawContext | None = None,
     ) -> Measurement:
         """Validate the request end-to-end and read fresh bytes.
 
@@ -117,20 +129,16 @@ class RequestGate:
         measured bytes, and "exactly one provenance record per request"
         forbids a second write. The callable runs after the read and
         before the record is written.
+
+        *draw* is the request's per-token context (spec 2.3): it keys a
+        PRNG control and is recorded in the provenance record. Callers
+        that send none get the defaults (the nonce keying row).
         """
         config = self._config
+        draw = draw or NO_CONTEXT
 
         # ── auth ────────────────────────────────────────────────────────
-        metadata = dict(context.invocation_metadata())
-        api_key = metadata.get(config.auth.header, "")
-        if not api_key:
-            await context.abort(
-                grpc.StatusCode.UNAUTHENTICATED,
-                f"API key required (pass via metadata key {config.auth.header!r})",
-            )
-        key_info = await self._db.validate_api_key(api_key)
-        if not key_info:
-            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid API key")
+        metadata, key_info = await self._authenticate(context)
 
         # ── rate limit ──────────────────────────────────────────────────
         rate_limit = key_info.get("rate_limit")
@@ -140,6 +148,13 @@ class RequestGate:
             await context.abort(
                 grpc.StatusCode.RESOURCE_EXHAUSTED,
                 f"Rate limit exceeded. Limit: {rate_limit} requests per minute.",
+            )
+
+        if draw.request_class not in REQUEST_CLASSES:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"request_class must be one of {', '.join(REQUEST_CLASSES)} "
+                f"(empty means interactive), got {draw.request_class!r}",
             )
 
         # ── conditioning ────────────────────────────────────────────────
@@ -223,6 +238,7 @@ class RequestGate:
                 raw_bytes,
                 timeout=config.server.request_timeout,
                 allowed_devices=allowed_devices,
+                draw=draw,
             )
         except TimeoutError:
             await context.abort(
@@ -264,6 +280,7 @@ class RequestGate:
                 sequence_id=sequence_id,
                 api_key_id=key_info["id"],
                 extras=extras,
+                draw=draw,
             )
         except ProvenanceWriteError as exc:
             # provenance.strict: an unrecorded request must not be served.
@@ -277,4 +294,31 @@ class RequestGate:
             conditioning_echo=(
                 conditioning.canonical() if CONDITIONING_HEADER in metadata else None
             ),
+            keying=read.keying,
         )
+
+    async def end_of_reply(self, context: grpc.aio.ServicerContext, reply_id: str) -> None:
+        """Accept an ``end_of_reply`` message: authenticated, no read, no record.
+
+        The message carries no bytes (``bytes_needed`` 0), so it touches
+        neither the limits nor the usage ledger. Releasing the reply's
+        card binding is wired with the card pools.
+        """
+        await self._authenticate(context)
+        logger.debug("end_of_reply for %r (no card binding to release yet)", reply_id)
+
+    async def _authenticate(
+        self, context: grpc.aio.ServicerContext
+    ) -> tuple[dict[str, str], dict]:
+        """``(metadata, key_info)`` of an authenticated call; aborts otherwise."""
+        metadata = dict(context.invocation_metadata())
+        api_key = metadata.get(self._config.auth.header, "")
+        if not api_key:
+            await context.abort(
+                grpc.StatusCode.UNAUTHENTICATED,
+                f"API key required (pass via metadata key {self._config.auth.header!r})",
+            )
+        key_info = await self._db.validate_api_key(api_key)
+        if not key_info:
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid API key")
+        return metadata, key_info

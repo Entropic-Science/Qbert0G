@@ -7,13 +7,14 @@ import time
 
 import pytest
 import pytest_asyncio
-from conftest import SEED_A, SEED_B, make_profile_config
+from conftest import SEED_A, make_profile_config
 
 import qbert0g.devices as devices_mod
-from qbert0g.controls import uniform_stream_bytes
+from qbert0g.controls import derive_key, keyed_bytes, regenerate
 from qbert0g.devices import DeviceManager, DeviceStatus
 from qbert0g.profiles import parity_bytes_needed, xnor
 from qbert0g.sources import (
+    DrawContext,
     ProvenanceLog,
     ProvenanceWriteError,
     SourceRouter,
@@ -66,23 +67,90 @@ class TestResolution:
 
 
 class TestControls:
-    async def test_control_read_is_reproducible_from_fact(self, router):
+    async def test_nonce_row_without_context(self, router):
         read1 = await router.read("prng-a", 100)
-        read2 = await router.read("prng-a", 50)
+        read2 = await router.read("prng-a", 100)
         fact1, fact2 = read1.inputs[0], read2.inputs[0]
         assert fact1["kind"] == "prng"
-        assert (fact1["seed"], fact1["stream_offset_bytes"]) == (SEED_A, 0)
-        assert fact2["stream_offset_bytes"] == 100  # contiguous stream
-        # Offline regeneration from nothing but the provenance facts:
-        assert read1.data == uniform_stream_bytes(int(SEED_A, 16), 0, 100)
-        assert read2.data == uniform_stream_bytes(int(SEED_A, 16), 100, 50)
+        assert read1.keying == fact1["keying"] == "nonce"
+        assert fact1["control_seed"] == SEED_A and fact1["position"] == 0
+        assert fact1["nonce"] != fact2["nonce"]  # one nonce per request
+        assert read1.data != read2.data
+        for read, fact in ((read1, fact1), (read2, fact2)):
+            key = derive_key(int(SEED_A, 16), bytes.fromhex(fact["nonce"]))
+            assert read.data == keyed_bytes(key, 0, 100)
+            assert read.data == regenerate(fact)  # from the fact alone
+        for gone in ("stream_offset_bytes", "draw_index", "seed"):
+            assert gone not in fact1
 
-    async def test_pure_prng_profile_is_deterministic(self, router):
-        read = await router.read("pp-match", 256)
-        expected = xnor(
-            uniform_stream_bytes(int(SEED_A, 16), 0, 256),
-            uniform_stream_bytes(int(SEED_B, 16), 0, 256),
+    async def test_seed_row(self, router):
+        draw = DrawContext(reply_id="arm/eval/p01/0", token_index=17, seed=1234567890123)
+        read = await router.read("prng-a", 12800, draw=draw)
+        fact = read.inputs[0]
+        assert read.keying == "seed"
+        assert fact["seed"] == 1234567890123
+        assert (fact["reply_id"], fact["token_index"], fact["position"]) == (
+            "arm/eval/p01/0", 17, 17
         )
+        assert fact["generator"] == "philox;counter=[0,0,0,token_index]"
+        assert "control_seed" not in fact
+        # The contract vector (seed 1234567890123, position 17, n 12800).
+        assert read.data[:8].hex() == "ebd31222ccf3df15"
+        # The seed is used as it is: the control's own seed plays no part.
+        other = await router.read("prng-b", 12800, draw=draw)
+        assert other.data == read.data
+
+    async def test_reply_row(self, router):
+        draw = DrawContext(reply_id="r-7", token_index=3)
+        read = await router.read("prng-a", 64, draw=draw)
+        fact = read.inputs[0]
+        assert read.keying == "reply"
+        assert fact["control_seed"] == SEED_A and fact["position"] == 3
+        assert read.data == keyed_bytes(derive_key(int(SEED_A, 16), b"r-7"), 3, 64)
+        assert read.data == regenerate(fact)
+        other = await router.read("prng-b", 64, draw=draw)
+        assert other.data != read.data  # the control seed separates controls
+
+    async def test_same_draw_alone_concurrent_and_after_restart(self, tmp_path, router):
+        """Acceptance 15a, server half: bytes depend on (seed, position, n) only."""
+        wanted = [DrawContext(reply_id="r", token_index=i, seed=99) for i in range(8)]
+        alone = [(await router.read("prng-a", 4800, draw=d)).data for d in wanted]
+
+        # Among other requests, in another order, all at once.
+        noise = [DrawContext(reply_id=f"x{i}", token_index=i) for i in range(8)]
+        mixed = list(reversed(wanted)) + noise
+        reads = await asyncio.gather(
+            *(router.read("prng-a", 4800 if d.seed else 777, draw=d) for d in mixed)
+        )
+        concurrent = {d.token_index: r.data for d, r in zip(mixed, reads, strict=True) if d.seed}
+        assert [concurrent[i] for i in range(8)] == alone
+
+        # A freshly built router (a restart) serves the same bytes.
+        config = make_profile_config(tmp_path / "again")
+        manager = DeviceManager(config)
+        await manager.initialize()
+        try:
+            fresh = SourceRouter(config, manager)
+            again = [(await fresh.read("prng-a", 4800, draw=d)).data for d in wanted]
+        finally:
+            await manager.shutdown()
+        assert again == alone
+        assert alone[0] == keyed_bytes(99, 0, 4800)
+
+    async def test_router_holds_no_control_locks(self, router):
+        assert not hasattr(router, "_control_locks")
+
+    async def test_seed_sent_to_a_card_is_ignored(self, router):
+        read = await router.read("mock-0", 32, draw=DrawContext(seed=5, reply_id="r"))
+        assert read.keying == ""
+        assert read.inputs == [{"id": "mock-0", "kind": "mock", "raw_bytes": 32}]
+
+    async def test_pure_prng_profile_keys_inputs_without_the_seed(self, router):
+        draw = DrawContext(reply_id="r-1", token_index=2, seed=5)
+        read = await router.read("pp-match", 256, draw=draw)
+        assert read.keying == ""  # a profile is not a control
+        assert [f["keying"] for f in read.inputs] == ["reply", "reply"]
+        expected = xnor(regenerate(read.inputs[0]), regenerate(read.inputs[1]))
         assert read.data == expected
         assert [f["kind"] for f in read.inputs] == ["prng", "prng"]
         assert read.max_pair_skew_ns is None  # no pairing constraints for PRNG
@@ -113,7 +181,7 @@ class TestMixedAndParity:
         assert len(read.data) == 64
         kinds = {f["id"]: f["kind"] for f in read.inputs}
         assert kinds == {"mock-0": "mock", "prng-a": "prng"}
-        assert read.inputs[1]["seed"] == SEED_A  # prng regenerability facts present
+        assert read.inputs[1]["control_seed"] == SEED_A  # prng regenerability facts present
 
     async def test_parity_raw_consumption_recorded(self, mixed_router):
         read = await mixed_router.read("par-prng", 32)
@@ -229,6 +297,18 @@ class TestProvenance:
         assert record["api_key_id"] == "key-1"
         assert {f["kind"] for f in record["inputs"]} == {"mock"}
         assert record["ts"] and record["request_id"]
+        # The draw context is on every record; a caller without one gets the defaults.
+        assert (record["reply_id"], record["token_index"], record["request_class"]) == (
+            None, 0, "interactive"
+        )
+
+    async def test_record_carries_the_draw_context(self, router):
+        draw = DrawContext(reply_id="r-3", token_index=11, request_class="research")
+        read = await router.read("mock-0", 8, draw=draw)
+        record = router.record_provenance(read, protocol="qr_entropy", served_bytes=8, draw=draw)
+        assert (record["reply_id"], record["token_index"], record["request_class"]) == (
+            "r-3", 11, "research"
+        )
 
     def test_write_failure_logs_and_continues(self, tmp_path, caplog):
         log = ProvenanceLog(str(tmp_path), strict=False)  # a directory: open() fails

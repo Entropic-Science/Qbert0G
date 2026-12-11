@@ -10,9 +10,10 @@ JSONL), rebuilds the raw block the server read, checks its sha256 against
 the recorded (public) key and bits discarded, and compares the sha256 of the
 result with ``conditioning.served_sha256``.
 
-- a PRNG control's raw block is regenerated from the record alone
-  (``prng_uniform``), plus ``--model`` (``prng_markov``) or ``--pool``
-  (``prng_resample``);
+- a PRNG control's raw block is regenerated from the record alone with the
+  server's own functions (``qbert0g.controls.regenerate``: the keying, the
+  seed or control seed, the reply id or nonce, the position), plus
+  ``--model`` (``prng_markov``) or ``--pool`` (``prng_resample``);
 - a card's raw block comes from a recorded dump of that read (``--dump``,
   optionally at ``--offset``).
 
@@ -40,12 +41,7 @@ from pathlib import Path
 import numpy as np
 
 from qbert0g.config import DEFAULT_DISCARD_BITS, DEFAULT_KEY, normalize_key
-from qbert0g.controls import (
-    markov_stream_bytes,
-    resample_window_bytes,
-    resample_window_offset,
-    uniform_stream_bytes,
-)
+from qbert0g.controls import regenerate, resample_window_offset
 from qbert0g.profiles import aes128_raw_bytes_needed, aes128_truncate
 
 FAIR_MEAN = 127.5
@@ -91,17 +87,19 @@ def raw_block(
     fact = inputs[0]
     n = int(fact["raw_bytes"])
     if fact.get("kind") == "prng":
-        seed = int(str(fact["seed"]), 16)
-        stream_offset = int(fact["stream_offset_bytes"])
-        if "pool_sha256" in fact:
-            if pool is None:
-                raise ReplayError("a prng_resample record needs --pool")
-            return resample_window_bytes(pool, seed, int(fact["draw_index"]), n)
-        if "model_sha256" in fact:
-            if model is None:
-                raise ReplayError("a prng_markov record needs --model")
-            return markov_stream_bytes(model, seed, stream_offset, n)
-        return uniform_stream_bytes(seed, stream_offset, n)
+        if "keying" not in fact:
+            raise ReplayError(
+                "this control record predates keyed controls (no `keying`); "
+                "it cannot be replayed by this version"
+            )
+        if "pool_sha256" in fact and pool is None:
+            raise ReplayError("a prng_resample record needs --pool")
+        if "model_sha256" in fact and model is None:
+            raise ReplayError("a prng_markov record needs --model")
+        try:
+            return regenerate(fact, pool=pool, model=model)
+        except (KeyError, ValueError, OSError) as exc:
+            raise ReplayError(f"cannot regenerate the control block: {exc}") from exc
     if dump is None:
         raise ReplayError(f"a card read ({fact.get('id')!r}) needs --dump of the raw block")
     block = dump[offset : offset + n]
@@ -181,7 +179,7 @@ def summarize(label: str, data: bytes, block_bytes: int) -> dict[str, float | st
 
 
 def resampled(data: bytes, seed: int, block_bytes: int, draws: int) -> bytes:
-    """*draws* PRNG-chosen windows of *block_bytes*, concatenated."""
+    """*draws* PRNG-chosen windows of *block_bytes*, concatenated (key *seed*, positions 0..)."""
     out = bytearray()
     for i in range(draws):
         offset = resample_window_offset(seed, i, len(data), block_bytes)

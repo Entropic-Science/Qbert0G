@@ -125,8 +125,9 @@ devices:
 # ── PRNG control sources (matched study controls — loudly NOT quantum) ──────
 # Seeded pseudorandom sources for PRNG-vs-QRNG experiment arms
 # (qr-llm-research). `seed` is REQUIRED (128-bit hex: 0x + 32 digits; no
-# silent time-seeding) so any served block is regenerable offline from
-# (id, seed, stream_offset_bytes). API keys bind to control ids exactly like
+# silent time-seeding). Draws are keyed (request seed, or this seed + reply
+# id, or a per-request nonce) at the token's position, so any served block
+# is regenerable offline from its provenance record. API keys bind to control ids exactly like
 # device ids (see auth above); byte-path draws through these keys produce
 # `kind: "prng"` provenance records — never laundered as quantum. Neither
 # control fronts a card and neither appears in integration.sources, so

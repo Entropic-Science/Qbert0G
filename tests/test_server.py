@@ -5,6 +5,7 @@ loop, so a blocking sync client here would deadlock.
 """
 
 import time
+from pathlib import Path
 
 import grpc
 import pytest
@@ -277,14 +278,137 @@ class TestDrawContextFields:
             "ref_window_bytes": 17,
         }
 
-    async def test_served_response_leaves_the_context_at_defaults(self, address):
+    async def test_card_reply_reports_api_level_2_and_no_keying(self, server, address):
         async with grpc.aio.insecure_channel(address) as channel:
             stub = entropy_service_pb2_grpc.EntropyServiceStub(channel)
             response = await stub.GetEntropy(
                 entropy_service_pb2.EntropyRequest(
-                    bytes_needed=16, sequence_id=3, reply_id="r-1", token_index=7
+                    bytes_needed=16,
+                    sequence_id=3,
+                    reply_id="r-1",
+                    token_index=7,
+                    seed=5,
+                    has_seed=True,  # a seed sent to a card is ignored
                 ),
-                metadata=(("api-key", ADMIN_KEY),),
+                metadata=METADATA,
             )
         assert len(response.data) == 16 and response.sequence_id == 3
-        assert response.api_level == 0 and response.keying == "" and response.ref_applied == ""
+        assert response.api_level == 2
+        assert response.keying == "" and response.ref_applied == ""
+        record = _last_record(server)
+        assert (record["reply_id"], record["token_index"], record["request_class"]) == (
+            "r-1", 7, "interactive"
+        )
+        assert "seed" not in record["inputs"][0]
+
+
+def _last_record(server) -> dict:
+    import json
+
+    path = Path(server.config.provenance.path)
+    lines = path.read_text().splitlines() if path.exists() else []
+    return json.loads(lines[-1]) if lines else {}
+
+
+class TestDrawContextServed:
+    """The draw context of spec 2.3, served through the gate."""
+
+    async def _control_stub_key(self, profile_server, source_id="prng-a"):
+        raw_key, _ = await profile_server.db.create_api_key(
+            name=f"k-{source_id}", primary_device_id=source_id
+        )
+        return (("api-key", raw_key),)
+
+    async def test_control_keying_rows(self, profile_server, profile_address):
+        from qbert0g.controls import keyed_bytes
+
+        metadata = await self._control_stub_key(profile_server)
+        requests = {
+            "seed": entropy_service_pb2.EntropyRequest(
+                bytes_needed=4800, reply_id="r", token_index=1, seed=1, has_seed=True
+            ),
+            "reply": entropy_service_pb2.EntropyRequest(
+                bytes_needed=4800, reply_id="r", token_index=1
+            ),
+            "nonce": entropy_service_pb2.EntropyRequest(bytes_needed=4800),
+        }
+        async with grpc.aio.insecure_channel(profile_address) as channel:
+            stub = entropy_service_pb2_grpc.EntropyServiceStub(channel)
+            replies = {
+                row: await stub.GetEntropy(request, metadata=metadata)
+                for row, request in requests.items()
+            }
+        assert {row: r.keying for row, r in replies.items()} == {
+            "seed": "seed", "reply": "reply", "nonce": "nonce"
+        }
+        assert all(r.api_level == 2 and r.device_id == "prng-a" for r in replies.values())
+        # Seed 1, position 1, 4800 bytes: the contract vector.
+        assert replies["seed"].data[:8].hex() == "bb6118551fa11845"
+        assert replies["seed"].data == keyed_bytes(1, 1, 4800)
+
+    async def test_same_request_twice_same_bytes(self, profile_server, profile_address):
+        metadata = await self._control_stub_key(profile_server)
+        request = entropy_service_pb2.EntropyRequest(
+            bytes_needed=64, reply_id="r-2", token_index=4
+        )
+        async with grpc.aio.insecure_channel(profile_address) as channel:
+            stub = entropy_service_pb2_grpc.EntropyServiceStub(channel)
+            first = await stub.GetEntropy(request, metadata=metadata)
+            await stub.GetEntropy(
+                entropy_service_pb2.EntropyRequest(bytes_needed=999, reply_id="other"),
+                metadata=metadata,
+            )
+            second = await stub.GetEntropy(request, metadata=metadata)
+        assert first.data == second.data
+
+    async def test_end_of_reply_reads_nothing(self, server, address):
+        key = await server.db.validate_api_key(ADMIN_KEY)
+        usage_before = await server.db.get_usage_today(key["id"])
+        async with grpc.aio.insecure_channel(address) as channel:
+            stub = entropy_service_pb2_grpc.EntropyServiceStub(channel)
+            unary = await stub.GetEntropy(
+                entropy_service_pb2.EntropyRequest(
+                    bytes_needed=0, sequence_id=8, reply_id="r-1", end_of_reply=True
+                ),
+                metadata=METADATA,
+            )
+            call = stub.StreamEntropy(metadata=METADATA)
+            await call.write(entropy_service_pb2.EntropyRequest(bytes_needed=16, sequence_id=1))
+            streamed = [await call.read()]
+            await call.write(
+                entropy_service_pb2.EntropyRequest(
+                    bytes_needed=0, sequence_id=2, reply_id="r-1", end_of_reply=True
+                )
+            )
+            streamed.append(await call.read())
+            await call.write(entropy_service_pb2.EntropyRequest(bytes_needed=16, sequence_id=3))
+            streamed.append(await call.read())
+            await call.done_writing()
+        assert unary.data == b"" and unary.sequence_id == 8 and unary.api_level == 2
+        assert [len(r.data) for r in streamed] == [16, 0, 16]  # the stream lives on
+        assert [r.sequence_id for r in streamed] == [1, 2, 3]
+        usage = await server.db.get_usage_today(key["id"])
+        assert usage["requests"] == usage_before["requests"] + 2  # the two reads only
+        assert usage["bytes_served"] == usage_before["bytes_served"] + 32
+        records = Path(server.config.provenance.path).read_text().splitlines()
+        assert len(records) == 2  # one per read; end_of_reply writes none
+
+    async def test_end_of_reply_still_needs_a_key(self, address):
+        async with grpc.aio.insecure_channel(address) as channel:
+            stub = entropy_service_pb2_grpc.EntropyServiceStub(channel)
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await stub.GetEntropy(
+                    entropy_service_pb2.EntropyRequest(end_of_reply=True, reply_id="r")
+                )
+        assert exc_info.value.code() == grpc.StatusCode.UNAUTHENTICATED
+
+    async def test_unknown_request_class_refused(self, address):
+        async with grpc.aio.insecure_channel(address) as channel:
+            stub = entropy_service_pb2_grpc.EntropyServiceStub(channel)
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await stub.GetEntropy(
+                    entropy_service_pb2.EntropyRequest(bytes_needed=8, request_class="batch"),
+                    metadata=METADATA,
+                )
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        assert "request_class" in exc_info.value.details()

@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 
 import grpc
+import numpy as np
 import pytest
 import pytest_asyncio
 from conftest import ADMIN_KEY, SEED_A, make_config
@@ -29,11 +30,11 @@ from qbert0g.config import (
 )
 from qbert0g.controls import (
     MIN_POOL_BYTES,
-    PrngResampleControl,
+    Control,
+    keyed_bytes,
     make_control,
-    resample_window_bytes,
+    regenerate,
     resample_window_offset,
-    uniform_stream_bytes,
 )
 from qbert0g.devices import MockDevice
 from qbert0g.profiles import (
@@ -369,9 +370,22 @@ class TestConfig:
 
 
 def _write_pool(tmp_path: Path, size: int = MIN_POOL_BYTES) -> Path:
-    """A deterministic, obviously non-uniform pool (position-coded bytes)."""
+    """A deterministic pool of keyed-generator bytes."""
     path = tmp_path / "pool.bin"
-    path.write_bytes(uniform_stream_bytes(int(SEED_A, 16), 0, size))
+    path.write_bytes(keyed_bytes(int(SEED_A, 16), 0, size))
+    return path
+
+
+def _write_model(tmp_path: Path) -> Path:
+    """A Markov model with a skewed initial row and uniform transitions."""
+    initial = np.linspace(1.0, 2.0, 256)
+    path = tmp_path / "markov.npz"
+    np.savez(
+        path,
+        initial=initial / initial.sum(),
+        transition=np.full((256, 256), 1 / 256),
+        meta=json.dumps({"source_device_id": "mock-0"}),
+    )
     return path
 
 
@@ -384,27 +398,19 @@ class TestResampleControl:
         pool = _write_pool(tmp_path)
         data = pool.read_bytes()
         control = make_control(_resample_config(pool))
-        assert isinstance(control, PrngResampleControl)
+        assert isinstance(control, Control)
         assert control.kind == "prng"
         assert control.pool_sha256 == hashlib.sha256(data).hexdigest()
-        for index in range(5):
-            window = control.read(1000)
-            offset = control.last_window_offset
+        for position in range(5):
+            window, extra = control.draw(7, position, 1000)
+            offset = extra["window_offset"]
             assert window == data[offset : offset + 1000]
-            assert offset == resample_window_offset(int(SEED_A, 16), index, len(data), 1000)
-        assert control.draw_index == 5
-
-    def test_offline_regeneration_matches(self, tmp_path):
-        pool = _write_pool(tmp_path)
-        control = make_control(_resample_config(pool))
-        served = [control.read(n) for n in (10, 4096, 777)]
-        for index, (n, block) in enumerate(zip((10, 4096, 777), served, strict=True)):
-            assert resample_window_bytes(str(pool), int(SEED_A, 16), index, n) == block
+            assert offset == resample_window_offset(7, position, len(data), 1000)
 
     def test_windows_stay_inside_the_pool(self, tmp_path):
         size = MIN_POOL_BYTES
-        for index in range(200):
-            offset = resample_window_offset(int(SEED_A, 16), index, size, size - 3)
+        for position in range(200):
+            offset = resample_window_offset(int(SEED_A, 16), position, size, size - 3)
             assert 0 <= offset <= 3
         assert resample_window_offset(int(SEED_A, 16), 0, size, size) == 0
         with pytest.raises(ValueError, match="pool size"):
@@ -433,6 +439,12 @@ def _conditioning_config(tmp_path: Path, **overrides) -> Config:
         "controls": [
             {"id": "prng-a", "type": "prng_uniform", "seed": SEED_A},
             {"id": "resample-0", "type": "prng_resample", "seed": SEED_A, "pool": str(pool)},
+            {
+                "id": "markov-0",
+                "type": "prng_markov",
+                "seed": SEED_A,
+                "model": str(_write_model(tmp_path)),
+            },
         ],
     }
     data.update(overrides)
@@ -550,7 +562,7 @@ class TestServedConditioning:
 
     async def test_card_dump_replays_with_the_script(self, cond_server, monkeypatch, tmp_path):
         """Acceptance 2 for a card: dump + record -> served bytes (served_sha256)."""
-        dump = uniform_stream_bytes(int(SEED_A, 16), 0, 12_800)
+        dump = keyed_bytes(int(SEED_A, 16), 0, 12_800)
         _card_serves(monkeypatch, dump)
         address = f"127.0.0.1:{cond_server.port}"
         async with grpc.aio.insecure_channel(address) as channel:
@@ -607,9 +619,8 @@ class TestServedConditioning:
         assert record["served_bytes"] == 100
         assert fact["kind"] == "prng"  # never laundered by the cipher
         assert fact["raw_bytes"] == cond["raw_bytes"] == 13 * 16
-        raw = uniform_stream_bytes(
-            int(fact["seed"], 16), fact["stream_offset_bytes"], fact["raw_bytes"]
-        )
+        assert fact["keying"] == "nonce"  # this caller sent no draw context
+        raw = regenerate(fact)
         assert hashlib.sha256(raw).hexdigest() == cond["raw_sha256"]
         replayed = aes128_truncate(
             raw, record["served_bytes"], bytes.fromhex(cond["key"]), cond["discard_bits"]
@@ -651,11 +662,66 @@ class TestServedConditioning:
             fact = record["inputs"][0]
             assert fact["kind"] == "prng"
             assert fact["pool_sha256"] == hashlib.sha256(Path(pool).read_bytes()).hexdigest()
-            regenerated = resample_window_bytes(
-                pool, int(fact["seed"], 16), fact["draw_index"], fact["raw_bytes"]
-            )
-            assert regenerated == response.data
+            assert regenerate(fact, pool=pool) == response.data
             assert Path(pool).read_bytes()[fact["window_offset"] :][:500] == response.data
+
+    @pytest.mark.parametrize(
+        ("source_id", "files"),
+        [("prng-a", {}), ("resample-0", {"pool": 1}), ("markov-0", {"model": 2})],
+    )
+    async def test_each_keyed_control_replays_with_the_script(
+        self, cond_server, source_id, files
+    ):
+        """Acceptance 2 for every control, seed row: record -> block -> AES -> served."""
+        address = f"127.0.0.1:{cond_server.port}"
+        key = await _key_for(cond_server, source_id)
+        request = entropy_service_pb2.EntropyRequest(
+            bytes_needed=4800,
+            sequence_id=77,
+            reply_id="arm/eval/p01/0",
+            token_index=17,
+            seed=1234567890123,
+            has_seed=True,
+            request_class="research",
+        )
+        async with grpc.aio.insecure_channel(address) as channel:
+            stub = entropy_service_pb2_grpc.EntropyServiceStub(channel)
+            response = await stub.GetEntropy(request, metadata=(*key, *AES[1:]))
+        assert response.keying == "seed" and response.api_level == 2
+        assert response.device_id == source_id
+        record = _records(cond_server)[-1]
+        assert (record["reply_id"], record["token_index"], record["request_class"]) == (
+            "arm/eval/p01/0", 17, "research"
+        )
+        fact = record["inputs"][0]
+        assert fact["kind"] == "prng" and fact["keying"] == "seed"
+        assert fact["seed"] == 1234567890123 and fact["position"] == 17
+        assert fact["raw_bytes"] == 12_800
+
+        args = {
+            "pool": cond_server.config.controls[1].pool,
+            "model": cond_server.config.controls[2].model,
+        }
+        given = {name: args[name] for name in files}
+        result = conditioning_check.replay(record, conditioning_check.raw_block(record, **given))
+        assert result["raw_ok"] and result["served_ok"]
+        assert result["served"] == response.data
+        cli = ["replay", cond_server.config.provenance.path, "--sequence-id", "77"]
+        for name, value in given.items():
+            cli += [f"--{name}", value]
+        assert conditioning_check.main(cli) == 0
+        if source_id == "prng-a":
+            # The uniform control's raw block is the contract vector itself.
+            raw = conditioning_check.raw_block(record)
+            assert hashlib.sha256(raw).hexdigest() == (
+                "95784840252f9cca40c7082dcacafea69b1930a83e29a0ccff610b56255fb434"
+            )
+
+    async def test_pre_keyed_control_record_is_refused(self):
+        record = {"inputs": [{"id": "prng-a", "kind": "prng", "raw_bytes": 16, "seed": SEED_A,
+                              "stream_offset_bytes": 0}]}
+        with pytest.raises(conditioning_check.ReplayError, match="predates keyed"):
+            conditioning_check.raw_block(record)
 
     async def test_aes_device_records_shas_and_quantum_kind(self, cond_server):
         address = f"127.0.0.1:{cond_server.port}"
@@ -689,7 +755,7 @@ class TestServedConditioning:
             initial = dict(await call.initial_metadata())
         assert [r.sequence_id for r in replies] == [1, 2, 3]
         assert all(len(r.data) == 48 for r in replies)
-        assert all(r.api_level == 0 for r in replies)  # draw context not filled yet
+        assert all(r.api_level == 2 for r in replies)
         assert initial[CONDITIONING_APPLIED_HEADER] == DEFAULT_CANONICAL
         assert all("conditioning" in rec for rec in _records(cond_server)[-3:])
 

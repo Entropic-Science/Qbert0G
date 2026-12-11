@@ -219,7 +219,7 @@ class TestConditioningSeam:
 
         from qr_sampler.config.conditioning import Conditioning
 
-        from qbert0g.controls import uniform_stream_bytes
+        from qbert0g.controls import regenerate
         from qbert0g.profiles import aes128_truncate
 
         address, raw_key, config = cond_address
@@ -242,9 +242,7 @@ class TestConditioningSeam:
         fact, cond = record["inputs"][0], record["conditioning"]
         assert fact["kind"] == "prng"
         assert fact["raw_bytes"] == selection.raw_bytes_needed(4800) == 12_800
-        raw = uniform_stream_bytes(
-            int(fact["seed"], 16), fact["stream_offset_bytes"], fact["raw_bytes"]
-        )
+        raw = regenerate(fact)  # keyed control: the record alone rebuilds the block
         replayed = aes128_truncate(raw, 4800, bytes.fromhex(cond["key"]), cond["discard_bits"])
         assert replayed == data
         assert hashlib.sha256(data).hexdigest() == cond["served_sha256"]

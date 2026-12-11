@@ -111,13 +111,15 @@ devices:
 # ── PRNG control sources ─────────────────────────────────────────────────────
 # Seeded pseudorandom sources — loudly NOT quantum. They exist as matched
 # statistical controls for the quantum devices in experiment arms. `seed`
-# is REQUIRED (128-bit hex: 0x + 32 digits; no silent time-seeding) so any
-# served block is regenerable offline from (id, seed, stream_offset_bytes).
+# is REQUIRED (128-bit hex: 0x + 32 digits; no silent time-seeding). A draw
+# is keyed by the request's seed, or by this seed and the reply id (or a
+# per-request nonce), at the token's position, so any served block is
+# regenerable offline from its provenance record.
 # API keys bind to control ids exactly like device ids
 # (`qbert0g keys create --device prng-uniform-0`).
 controls:
   - id: "prng-uniform-0"
-    type: "prng_uniform"          # numpy PCG64 raw 64-bit output stream
+    type: "prng_uniform"          # Philox(key, counter=[0,0,0,position]).bytes(n)
     seed: "0x9e3779b97f4a7c15f39cc0605cedc834"
   # Order-1 byte Markov chain fitted to a specific quantum card's
   # statistical fingerprint. Fit the npz model from raw dumps with
@@ -235,8 +237,9 @@ profiles_defaults:
 # `qbert0g profiles pull`): source id, protocol, sequence_id, served
 # bytes, transform, per-input facts — hardware inputs carry raw_bytes /
 # chunk timestamps / flushed_bytes / error_present / error_bits (from the
-# chardev health snapshot); PRNG inputs carry seed / stream_offset_bytes /
-# model_sha256, so any pseudorandom involvement is explicit and greppable
+# chardev health snapshot); PRNG inputs carry keying / seed or control_seed /
+# reply_id or nonce / position / pool or model sha256, so any pseudorandom
+# involvement is explicit and greppable
 # (`"kind":"prng"`), and every PRNG-served block is regenerable offline.
 provenance:
   path: "./provenance.jsonl"
