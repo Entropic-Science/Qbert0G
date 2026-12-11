@@ -16,14 +16,18 @@ needs.
 ## Provisioning API keys
 
 Created with `qbert0g keys create`; keys bind to any source id (device,
-control, or profile). The draw keys bind to `dragonfly-0`; the PRNG study keys
-bind to the seeded control sources:
+control, profile, or pool of cards). The engine's key binds to the pool
+`dragonfly`, so each reply is served by one card from its first token to its
+last and two replies at once may get the two cards. qthought stays on one card
+by binding to it. The PRNG study keys bind to the seeded control sources:
 
 ```bash
-# Draw keys — all bound to the sole draw card:
-qbert0g keys create --name qr-sampler --device dragonfly-0 --max-bytes 2097152
+# Draw keys:
+qbert0g keys create --name qr-sampler --device dragonfly --max-bytes 2097152
 qbert0g keys create --name qthought   --device dragonfly-0
-qbert0g keys create --name external   --device dragonfly-0 --max-bytes 2097152
+qbert0g keys create --name external   --device dragonfly --max-bytes 2097152
+# An existing engine key moves to the pool with:
+#   qbert0g keys update --id <key id> --device dragonfly
 
 # PRNG-vs-QRNG study lanes (qr-llm-research) — bound to the `controls:`
 # entries in qbert0g.config.yaml. Draws through these keys produce
@@ -38,7 +42,9 @@ The study keys are pasted into the shared vLLM's
 `qbert_prng_resample` instances in `qr-server.env` — see the qr-sampler
 profile README).
 
-**No key binds draws to `dragonfly-1`** — it is the coherence reference only.
+Both cards serve draws through the pool and both stay in the coherence pair.
+A card that fails in the middle of a reply is not replaced by the other: the
+reply's next draws are `UNAVAILABLE` and the engine falls back with a label.
 
 ## `prng_markov` prerequisite — fit the model first (operator step)
 

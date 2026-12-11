@@ -275,3 +275,125 @@ class TestReadObserver:
         data, device_id, observation = await manager.read_bytes_observed("mock-0", 8)
         assert len(data) == 8 and observation is None
         assert manager.devices["mock-0"].status is DeviceStatus.ONLINE
+
+
+# ── the two-rank lock (spec 6.2) ─────────────────────────────────────────────
+
+
+class TestRankedLock:
+    async def _queue(self, lock, rank, tag, order):
+        async with lock.ranked(rank):
+            order.append(tag)
+
+    async def test_rank_0_before_rank_1_first_come_within_a_rank(self):
+        import asyncio
+
+        from qbert0g.devices import RANK_INTERACTIVE, RANK_RESEARCH, RankedLock
+
+        lock = RankedLock()
+        order: list[str] = []
+        await lock.acquire()
+        tasks = []
+        for tag, rank in (
+            ("research-1", RANK_RESEARCH),
+            ("interactive-1", RANK_INTERACTIVE),
+            ("research-2", RANK_RESEARCH),
+            ("interactive-2", RANK_INTERACTIVE),
+        ):
+            tasks.append(asyncio.create_task(self._queue(lock, rank, tag, order)))
+            await asyncio.sleep(0)  # queue them in this order
+        assert lock.waiting() == 4 and lock.waiting(RANK_RESEARCH) == 2
+        lock.release()
+        await asyncio.gather(*tasks)
+        assert order == ["interactive-1", "interactive-2", "research-1", "research-2"]
+        assert not lock.locked()
+
+    async def test_locked_while_anyone_waits_so_polling_cannot_jump_the_queue(self):
+        import asyncio
+
+        from qbert0g.devices import RankedLock
+
+        lock = RankedLock()
+        order: list[str] = []
+        await lock.acquire()
+        waiter = asyncio.create_task(self._queue(lock, 1, "queued", order))
+        await asyncio.sleep(0)
+        lock.release()  # handed straight to the waiter
+        assert lock.locked()
+        await waiter
+        assert order == ["queued"] and not lock.locked()
+
+    async def test_a_cancelled_wait_leaves_the_queue(self):
+        import asyncio
+
+        from qbert0g.devices import RankedLock
+
+        lock = RankedLock()
+        await lock.acquire()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(lock.acquire(1), 0.01)
+        assert lock.waiting() == 0
+        lock.release()
+        assert not lock.locked()
+
+    async def test_bad_rank_and_bad_release(self):
+        from qbert0g.devices import RankedLock
+
+        lock = RankedLock()
+        with pytest.raises(ValueError, match="rank"):
+            await lock.acquire(2)
+        with pytest.raises(RuntimeError):
+            lock.release()
+
+    def test_request_class_ranks(self):
+        from qbert0g.devices import RANK_INTERACTIVE, RANK_RESEARCH, rank_for
+
+        assert rank_for("research") == RANK_RESEARCH
+        assert rank_for("interactive") == rank_for("") == RANK_INTERACTIVE
+
+
+class TestReadWaiting:
+    async def test_research_waits_behind_interactive(self, manager):
+        import asyncio
+
+        state = manager.devices["mock-0"]
+        order: list[str] = []
+
+        async def read(tag: str, rank: int) -> None:
+            await manager.read_waiting("mock-0", 8, rank=rank)
+            order.append(tag)
+
+        await state.lock.acquire()
+        research = asyncio.create_task(read("research", 1))
+        await asyncio.sleep(0)
+        interactive = asyncio.create_task(read("interactive", 0))
+        await asyncio.sleep(0)
+        state.lock.release()
+        await asyncio.gather(research, interactive)
+        assert order == ["interactive", "research"]
+        assert state.requests_served == 2 and not state.lock.locked()
+
+    async def test_never_fails_over(self, manager):
+        from qbert0g.devices import DeviceUnavailableError
+
+        manager.devices["mock-0"].status = DeviceStatus.ERROR
+        manager.devices["mock-0"].error_message = "gone"
+        with pytest.raises(DeviceUnavailableError, match="mock-0 is error: gone"):
+            await manager.read_waiting("mock-0", 8)
+        assert manager.devices["mock-1"].requests_served == 0
+
+    async def test_polling_path_still_serves_a_single_device_key(self, manager):
+        import asyncio
+
+        # The 10 ms polling path takes a free device only: it waits out a
+        # queued pooled read, then serves.
+        state = manager.devices["mock-0"]
+        await state.lock.acquire()
+        pooled = asyncio.create_task(manager.read_waiting("mock-0", 8, rank=1))
+        await asyncio.sleep(0)
+        polled = asyncio.create_task(manager.read_bytes("mock-0", 8, timeout=2.0))
+        await asyncio.sleep(0.03)
+        state.lock.release()
+        await pooled
+        data, device_id = await polled
+        assert device_id in ("mock-0", "mock-1") and len(data) == 8

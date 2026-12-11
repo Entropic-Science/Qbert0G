@@ -38,6 +38,7 @@ def _write_config(tmp_path: Path) -> Path:
             {"id": "pp-match", "transform": "xnor", "inputs": ["prng-a", "prng-b"]},
             {"id": "raw-mock", "transform": "identity", "inputs": ["mock-0"]},
         ],
+        "pools": [{"id": "cards", "devices": ["mock-0", "mock-1"]}],
         "provenance": {"path": str(tmp_path / "provenance.jsonl")},
     }
     path = tmp_path / "config.yaml"
@@ -100,6 +101,7 @@ class TestSourcesList:
         assert "prng-a" in out and "prng" in out
         assert "pp-match" in out and "xnor" in out and "prng-a,prng-b" in out
         assert "ready" in out and "online" in out
+        assert "cards" in out and "pool" in out and "mock-0,mock-1" in out
 
 
 class TestProfilesPull:
@@ -406,3 +408,25 @@ class TestSourcesDescribe:
             main(["sources", "--config", str(config), "describe", "nope"])
         assert excinfo.value.code == 2
         assert "not a configured" in capsys.readouterr().err
+
+    def test_a_pool_is_refused_with_its_cards(self, tmp_path, capsys):
+        config = _write_config(tmp_path)
+        with pytest.raises(SystemExit) as excinfo:
+            main(["sources", "--config", str(config), "describe", "cards"])
+        assert excinfo.value.code == 2
+        assert "pool of cards (mock-0, mock-1)" in capsys.readouterr().err
+
+
+class TestKeysBindToAPool:
+    def test_create_and_update_with_a_pool_id(self, tmp_path, capsys):
+        config = _write_config(tmp_path)
+        main(["keys", "--config", str(config), "create", "--name", "engine", "--device", "mock-0"])
+        out = capsys.readouterr().out
+        key_id = next(
+            line.split(":", 1)[1].strip() for line in out.splitlines() if "ID:" in line
+        )
+        main(["keys", "--config", str(config), "update", "--id", key_id, "--device", "cards"])
+        out = capsys.readouterr().out
+        assert "Device:             cards" in out
+        main(["keys", "--config", str(config), "list"])
+        assert "cards" in capsys.readouterr().out

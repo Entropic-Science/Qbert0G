@@ -20,7 +20,11 @@ a live answer available for the PurityService draw path.
   pair through the EXACT paired-read choreography the serving path uses
   (sorted-id lock order, one freshness flush per device per evaluation,
   per-chunk monotonic timestamps), computes :func:`block_correlation`,
-  and stores the latest :class:`CoherenceValue` behind a plain
+  and feeds each side to its card's baseline window. It queues in rank 0
+  of each card's lock (:class:`~qbert0g.devices.RankedLock`, the rank of
+  interactive draws), so research draws cannot starve it; it runs once
+  per ``refresh_s``, so a draw waits for at most one evaluation. It then
+  stores the latest :class:`CoherenceValue` behind a plain
   attribute (single event loop — no lock needed). Failures leave the
   last value untouched; staleness is the consumer's check via
   :meth:`CoherenceMonitor.snapshot`, which reports ``valid_now=False``

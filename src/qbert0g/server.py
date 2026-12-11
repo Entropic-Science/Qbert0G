@@ -524,10 +524,11 @@ class QbertServer:
         # never start serving with a silently absent experiment arm.
         self.router = SourceRouter(config, self.devices, baseline=self.baseline)
         logger.info(
-            "Source namespace: %d device(s), %d control(s), %d profile(s)",
+            "Source namespace: %d device(s), %d control(s), %d profile(s), %d pool(s)",
             len(self.devices.devices),
             len(config.controls),
             len(config.profiles),
+            len(config.pools),
         )
 
         server = aio.server(

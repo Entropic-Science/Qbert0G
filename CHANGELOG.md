@@ -4,6 +4,26 @@
 
 ### Changed
 
+- **Two cards, one card per reply.** New `pools:` section; a pool id joins
+  the one namespace of devices, controls and profiles, and API keys bind to
+  it (`qbert0g keys update --device dragonfly`). A reply (`reply_id`) is
+  served by one card of the pool from its first draw to its last; a new
+  reply gets the online card with the fewest active replies (drew within
+  `active_window_s`), a tie going to the earlier card, so one reply at a
+  time always gets the first card. `device` pins a card of the key's pool
+  (any other pin is `INVALID_ARGUMENT`); a request without a reply id gets
+  the first card; `end_of_reply` and `affinity_ttl_s` end a binding. A pool
+  never fails over: a card that fails mid-reply is `UNAVAILABLE` for that
+  reply, and new replies are not given a card in `ERROR`. Provenance of a
+  pooled read gains `pool` and `affinity` (`new` / `bound` / `pinned`). A key
+  bound to a single device behaves as before.
+- **The device lock is a two-rank first-come queue.** Interactive draws and
+  the coherence monitor queue in rank 0, research draws (`request_class:
+  research`) in rank 1. A pooled read and a profile input wait on the lock in
+  their rank; the 10 ms polling path stays for keys bound to one device.
+- The shared deployment config pools both cards (`dragonfly`) and lists both
+  in `integration.sources`.
+
 - **Conditioning is AES-128, as in the ANU QRNG; the hashes are retired.**
   Mode `aes128` encrypts every 16-byte raw block on its own with AES-128
   under one public key and serves the first `(128 - discard_bits) / 8` bytes

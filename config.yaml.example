@@ -192,6 +192,18 @@ profiles:
 # bound is just looser than intended). Profiles NEVER fail over: if an
 # input is unavailable the request fails UNAVAILABLE — an experiment arm
 # must never silently change composition.
+# ── Pools of cards ───────────────────────────────────────────────────────────
+# Keys may bind to a pool id as to a device. Each reply (EntropyRequest
+# reply_id) is served by one card of the pool from its first draw to its
+# last; a new reply gets the online card with the fewest active replies, a tie
+# going to the earlier card. A pool never fails over. See spec 6.2 and
+# deployments/qr-server/qbert0g.config.yaml.example.
+# pools:
+#   - id: "dragonfly"
+#     devices: ["dragonfly-0", "dragonfly-1"]   # order is preference
+#     active_window_s: 5.0                      # a reply drawn within this is active
+#     affinity_ttl_s: 21600                     # a binding outlives its last draw this long
+
 profiles_defaults:
   chunk_bytes: 4096               # alternating paired-read chunk size
   max_skew_ns: 50000000           # pair-skew WARNING threshold (50 ms)
@@ -210,7 +222,7 @@ profiles_defaults:
 #   block_bytes: 2097152          # 2 MiB per draw (z ≈ 8192·δ sensitivity)
 #   default_integrator: bit_z     # serve path: bit_z | byte_z only
 #   secondaries: []               # aux stats per draw: cusum, rw_excursion
-#   sources: ["dragonfly-0"]      # ids drawable via PurityService
+#   sources: ["dragonfly-0", "dragonfly-1"]   # ids drawable via PurityService
 #
 # Background block-correlation monitor between two devices. Draws
 # report the latest value; stale (> max_age_s) or unavailable is served

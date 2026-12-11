@@ -476,18 +476,19 @@ class TestSharedQrServerConfig:
         assert config.limits.max_bytes_per_request == 2_097_152
         assert config.integration.block_bytes == 102_400
 
-    def test_both_cards_configured_but_only_dragonfly0_is_drawable(self):
+    def test_both_cards_serve_draws_as_one_pool(self):
+        """R23/R27: both cards are drawable, one card per reply."""
         config = Config.from_dict(self._raw())
         device_ids = {d.id for d in config.devices}
         assert {"dragonfly-0", "dragonfly-1"} <= device_ids
-        # dragonfly-0 is the ONLY drawable source; dragonfly-1 is not
-        # served via PurityService, nor via any profile/control.
-        assert config.integration.sources == ["dragonfly-0"]
-        assert "dragonfly-1" not in config.integration.sources
-        assert config.profiles == []  # no profile can front dragonfly-1 as a draw
+        assert config.integration.sources == ["dragonfly-0", "dragonfly-1"]
+        assert all(d.fingerprint for d in config.devices)  # both have their own
+        (pool,) = config.pools
+        assert (pool.id, pool.devices) == ("dragonfly", ["dragonfly-0", "dragonfly-1"])
+        assert (pool.active_window_s, pool.affinity_ttl_s) == (5.0, 21600.0)
+        assert config.profiles == []
         # The only controls are the seeded PRNG study sources — none fronts
-        # a live card (prng_resample replays a frozen dragonfly-0 pool), so
-        # dragonfly-1 stays undrawable.
+        # a live card (prng_resample replays a frozen dragonfly-0 pool).
         assert [(c.id, c.type) for c in config.controls] == [
             ("prng_uniform", "prng_uniform"),
             ("prng_markov", "prng_markov"),
@@ -528,12 +529,10 @@ class TestSharedQrServerConfig:
         assert by_id["prng_resample"].pool.endswith(".bin")
         assert by_id["prng_resample"].model == ""
 
-    def test_dragonfly1_appears_only_as_coherence_reference(self):
+    def test_coherence_monitor_reads_both_cards(self):
         config = Config.from_dict(self._raw())
         assert config.coherence.enabled is True
         assert set(config.coherence.pair) == {"dragonfly-0", "dragonfly-1"}
-        # The one and only place dragonfly-1 is referenced is the pair.
-        assert "dragonfly-1" not in config.integration.sources
 
     def test_pooling_and_pregeneration_are_refused(self):
         # The shared config ships them false; flipping either is a load error.

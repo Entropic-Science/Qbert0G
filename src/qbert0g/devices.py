@@ -37,6 +37,7 @@ import logging
 import os
 import subprocess
 import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -161,6 +162,92 @@ class ChardevDevice:
         os.close(self._fd)
 
 
+#: Lock ranks (spec 6.2). Interactive draws and the coherence monitor queue
+#: in rank 0, research draws in rank 1; first come first served within a rank.
+RANK_INTERACTIVE = 0
+RANK_RESEARCH = 1
+_RANKS = 2
+
+
+def rank_for(request_class: str) -> int:
+    """The lock rank of a request class: research yields to everything else."""
+    return RANK_RESEARCH if request_class == "research" else RANK_INTERACTIVE
+
+
+class RankedLock:
+    """A device lock with a two-rank first-come queue (spec 6.2).
+
+    A waiter of rank 0 is served before any waiter of rank 1, and waiters
+    of one rank in the order they came. ``release()`` hands the lock
+    straight to the next waiter, so :meth:`locked` stays true while anyone
+    waits and the 10 ms polling path of :meth:`DeviceManager.read_bytes`
+    (which only takes an unlocked device) can never jump the queue.
+
+    ``async with lock`` takes rank 0, as an ``asyncio.Lock`` would be taken.
+    Single event loop: no thread may touch it.
+    """
+
+    def __init__(self) -> None:
+        self._held = False
+        self._waiters: list[deque[asyncio.Future]] = [deque() for _ in range(_RANKS)]
+
+    def locked(self) -> bool:
+        return self._held
+
+    def waiting(self, rank: int | None = None) -> int:
+        """Waiters still queued (in *rank*, or in every rank)."""
+        queues = self._waiters if rank is None else [self._waiters[rank]]
+        return sum(1 for q in queues for f in q if not f.done())
+
+    async def acquire(self, rank: int = RANK_INTERACTIVE) -> bool:
+        if rank not in range(_RANKS):
+            raise ValueError(f"lock rank must be 0 or 1, got {rank!r}")
+        if not self._held and not self.waiting():
+            self._held = True
+            return True
+        future = asyncio.get_running_loop().create_future()
+        self._waiters[rank].append(future)
+        try:
+            await future
+        except asyncio.CancelledError:
+            if future.done() and not future.cancelled():
+                # The lock was handed over just as the wait was cancelled:
+                # pass it on rather than leave it held by nobody.
+                self.release()
+            else:
+                with contextlib.suppress(ValueError):
+                    self._waiters[rank].remove(future)
+            raise
+        return True
+
+    def release(self) -> None:
+        if not self._held:
+            raise RuntimeError("RankedLock.release() of an unlocked lock")
+        for queue in self._waiters:
+            while queue:
+                future = queue.popleft()
+                if not future.done():
+                    future.set_result(True)  # the lock stays held, by the waiter
+                    return
+        self._held = False
+
+    @contextlib.asynccontextmanager
+    async def ranked(self, rank: int):
+        """``async with lock.ranked(rank):`` — hold the lock, queued in *rank*."""
+        await self.acquire(rank)
+        try:
+            yield self
+        finally:
+            self.release()
+
+    async def __aenter__(self) -> RankedLock:
+        await self.acquire(RANK_INTERACTIVE)
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self.release()
+
+
 class DeviceStatus(Enum):
     OFFLINE = "offline"
     ONLINE = "online"
@@ -175,7 +262,7 @@ class DeviceState:
     config: DeviceConfig
     status: DeviceStatus = DeviceStatus.OFFLINE
     driver: Any | None = None  # pyqcc device handle or MockDevice
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    lock: RankedLock = field(default_factory=RankedLock)
     bytes_served: int = 0
     requests_served: int = 0
     last_request_time: float | None = None
@@ -196,6 +283,17 @@ class DeviceState:
         return ONE_SHOT_LIMITS.get(self.config.type, _UNBOUNDED_ONESHOT_LIMIT)
 
 
+class DeviceUnavailableError(RuntimeError):
+    """A named device is not online (offline, failed, or not configured)."""
+
+
+def _unavailable(device_id: str, state: DeviceState | None) -> str:
+    if state is None:
+        return f"Device {device_id} is not available"
+    detail = f": {state.error_message}" if state.error_message else ""
+    return f"Device {device_id} is {state.status.value}{detail}"
+
+
 #: Called with ``(device_id, raw bytes)`` right after a read, while the
 #: device lock is held; returns the read's observation, or None when the
 #: device is not tracked (spec 5.4).
@@ -207,7 +305,9 @@ class DeviceManager:
 
     Each device has a mutex so bytes are never served to two requests
     simultaneously. Requests route primary -> same type -> other types
-    (when ``server.failover_enabled``).
+    (when ``server.failover_enabled``), polling every 10 ms for a free
+    device (:meth:`read_bytes`); a pooled read waits on one card's lock in
+    its rank instead (:meth:`read_waiting`).
 
     A read observer (:meth:`set_observer`) sees every raw read, right
     after it and while the lock is still held, so the order it sees is
@@ -510,7 +610,7 @@ class DeviceManager:
         return order
 
     @contextlib.asynccontextmanager
-    async def acquire_for_profile(self, device_id: str) -> Any:
+    async def acquire_for_profile(self, device_id: str, rank: int = RANK_INTERACTIVE) -> Any:
         """Hold ONE device exclusively for a profile read (SourceRouter seam).
 
         Profiles never fail over, so this waits on the named device's
@@ -520,11 +620,14 @@ class DeviceManager:
         context go through :meth:`read_chunk_locked`, which skips the
         per-read flush — for paired profile reads freshness is per
         REQUEST, not per chunk (spec: flush once at request start).
+
+        The wait queues in *rank* (:class:`RankedLock`): the coherence
+        monitor and interactive draws in rank 0, research draws in rank 1.
         """
         state = self.devices.get(device_id)
         if state is None or state.status not in (DeviceStatus.ONLINE, DeviceStatus.BUSY):
             raise RuntimeError(f"Device {device_id} is not available")
-        async with state.lock:
+        async with state.lock.ranked(rank):
             state.status = DeviceStatus.BUSY
             try:
                 if state.driver is None:
@@ -557,6 +660,54 @@ class DeviceManager:
             raise
         state.bytes_served += num_bytes
         return data
+
+    async def read_waiting(
+        self,
+        device_id: str,
+        num_bytes: int,
+        *,
+        rank: int = RANK_INTERACTIVE,
+        timeout: float = 5.0,
+    ) -> tuple[bytes, Any]:
+        """One read of ONE device, waiting on its lock: ``(data, observation)``.
+
+        The pooled read (spec 6.2): no failover and no polling. The wait
+        queues in *rank* behind the read that holds the card, so a second
+        reply on a card costs one read's time. A card that is not online
+        (or fails while the request waits) raises
+        :class:`DeviceUnavailableError`; a read error marks it ERROR and
+        raises. ``TimeoutError`` when the lock is not had within *timeout*.
+        """
+        state = self.devices.get(device_id)
+        if state is None or state.status not in (DeviceStatus.ONLINE, DeviceStatus.BUSY):
+            raise DeviceUnavailableError(_unavailable(device_id, state))
+        try:
+            await asyncio.wait_for(state.lock.acquire(rank), timeout)
+        except TimeoutError:
+            raise TimeoutError(
+                f"Device {device_id} was not free within {timeout} seconds"
+            ) from None
+        try:
+            if state.status not in (DeviceStatus.ONLINE, DeviceStatus.BUSY):
+                raise DeviceUnavailableError(_unavailable(device_id, state))
+            state.status = DeviceStatus.BUSY
+            try:
+                data = await self._read_from_device(device_id, num_bytes)
+                observation = self.observe(device_id, data)
+            except Exception as exc:
+                state.status = DeviceStatus.ERROR
+                state.error_message = str(exc)
+                logger.error("Device %s read error: %s", device_id, exc)
+                raise
+            finally:
+                if state.status == DeviceStatus.BUSY:
+                    state.status = DeviceStatus.ONLINE
+            state.bytes_served += num_bytes
+            state.requests_served += 1
+            state.last_request_time = time.time()
+            return data, observation
+        finally:
+            state.lock.release()
 
     async def read_bytes(
         self,

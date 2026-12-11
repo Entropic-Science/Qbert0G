@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 import grpc
 
+from .affinity import PinError
 from .baseline import Observation
 from .config import RAW_REFERENCES, Config
 from .database import Database
@@ -90,6 +91,12 @@ class RequestGate:
     unchanged validation pipeline. Byte caps, rate limits, and usage
     accounting apply to SERVED bytes; raw input consumption of profiles
     is a provenance fact, not a limits fact.
+
+    A key bound to a pool (spec 6.2) is served one card per reply: the
+    request's ``reply_id`` keeps it on its card, ``device`` pins a card of
+    the pool (any other pin is ``INVALID_ARGUMENT``), and ``end_of_reply``
+    ends the binding. The provenance record names the pool and how the
+    card was chosen.
 
     Per-request conditioning (``aes128``, selected in request metadata —
     see profiles.py) is resolved HERE, in the same single path: the gate
@@ -277,6 +284,9 @@ class RequestGate:
                 allowed_devices=allowed_devices,
                 draw=draw,
             )
+        except PinError as exc:
+            # The request's ``device`` pin is not a card of the key's pool.
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
         except TimeoutError:
             await context.abort(
                 grpc.StatusCode.DEADLINE_EXCEEDED, "Request timed out waiting for device"
@@ -357,15 +367,18 @@ class RequestGate:
             reference=reference,
         )
 
-    async def end_of_reply(self, context: grpc.aio.ServicerContext, reply_id: str) -> None:
+    async def end_of_reply(self, context: grpc.aio.ServicerContext, reply_id: str) -> bool:
         """Accept an ``end_of_reply`` message: authenticated, no read, no record.
 
         The message carries no bytes (``bytes_needed`` 0), so it touches
-        neither the limits nor the usage ledger. Releasing the reply's
-        card binding is wired with the card pools.
+        neither the limits nor the usage ledger. When the key is bound to
+        a pool, the reply's card binding ends, so the card counts one
+        active reply less (spec 6.2). Returns whether a binding ended.
         """
-        await self._authenticate(context)
-        logger.debug("end_of_reply for %r (no card binding to release yet)", reply_id)
+        _metadata, key_info = await self._authenticate(context)
+        released = self._router.release_reply(key_info["primary_device_id"], reply_id)
+        logger.debug("end_of_reply for %r (binding released: %s)", reply_id, released)
+        return released
 
     async def _authenticate(
         self, context: grpc.aio.ServicerContext

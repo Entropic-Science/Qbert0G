@@ -475,3 +475,42 @@ class TestWatchRead:
             await router.watch_read(["prng-a"], 4)
         with pytest.raises(SourceUnavailableError, match="not a device"):
             await router.watch_read(["pp-match", "mock-0"], 4)
+
+
+class TestLockRanks:
+    """Profile inputs queue on their card's lock in the request's rank."""
+
+    async def test_research_profile_read_waits_behind_interactive(self, router):
+        lock = router._devices.devices["mock-0"].lock
+        order: list[str] = []
+
+        async def read(request_class: str) -> None:
+            await router.read("raw-mock", 16, draw=DrawContext(request_class=request_class))
+            order.append(request_class)
+
+        await lock.acquire()
+        research = asyncio.create_task(read("research"))
+        await asyncio.sleep(0)
+        interactive = asyncio.create_task(read("interactive"))
+        await asyncio.sleep(0.01)
+        assert lock.waiting(1) == 1 and lock.waiting(0) == 1
+        lock.release()
+        await asyncio.gather(research, interactive)
+        assert order == ["interactive", "research"]
+
+    async def test_pools_are_listed(self, tmp_path):
+        config = make_profile_config(
+            tmp_path, pools=[{"id": "cards", "devices": ["mock-0", "mock-1"]}]
+        )
+        manager = DeviceManager(config)
+        await manager.initialize()
+        try:
+            rows = {r["id"]: r for r in SourceRouter(config, manager).describe()}
+            assert rows["cards"]["kind"] == "pool"
+            assert rows["cards"]["inputs"] == "mock-0,mock-1"
+            assert rows["cards"]["availability"] == "ready"
+            manager.devices["mock-1"].status = DeviceStatus.ERROR
+            rows = {r["id"]: r for r in SourceRouter(config, manager).describe()}
+            assert rows["cards"]["availability"] == "1/2 cards online"
+        finally:
+            await manager.shutdown()

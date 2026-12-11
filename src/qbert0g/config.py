@@ -380,6 +380,24 @@ class ReferenceConfig:
 
 
 @dataclass
+class PoolConfig:
+    """A pool of cards (spec 6.2): API keys bind to its id as to a device.
+
+    ``devices`` is in order of preference. A reply is bound to one card of
+    the pool from its first draw to its last (:mod:`.affinity`); a new
+    reply gets the online card with the fewest active replies, a tie going
+    to the earlier card. ``active_window_s`` is how recently a bound reply
+    must have drawn to count as active; ``affinity_ttl_s`` is how long a
+    binding outlives its last draw when no ``end_of_reply`` arrives.
+    """
+
+    id: str
+    devices: list[str]
+    active_window_s: float = 5.0
+    affinity_ttl_s: float = 21600.0
+
+
+@dataclass
 class PurityConfig:
     """Purity-taxonomy serve-time knobs (purity.py)."""
 
@@ -398,6 +416,7 @@ class Config:
     devices: list[DeviceConfig] = field(default_factory=list)
     controls: list[ControlConfig] = field(default_factory=list)
     profiles: list[ProfileConfig] = field(default_factory=list)
+    pools: list[PoolConfig] = field(default_factory=list)
     profiles_defaults: ProfilesDefaultsConfig = field(default_factory=ProfilesDefaultsConfig)
     provenance: ProvenanceConfig = field(default_factory=ProvenanceConfig)
     database_path: str = "./qbert0g.db"
@@ -445,6 +464,7 @@ class Config:
                 "devices",
                 "controls",
                 "profiles",
+                "pools",
                 "profiles_defaults",
                 "provenance",
                 "database",
@@ -599,6 +619,7 @@ class Config:
         # bind to any of them interchangeably, so collisions are refused.
         controls = _parse_controls(data.get("controls", []) or [], seen_ids)
         profiles = _parse_profiles(data.get("profiles", []) or [], seen_ids)
+        pools = _parse_pools(data.get("pools", []) or [], seen_ids, devices=devices)
         profiles_defaults = _parse_profiles_defaults(data.get("profiles_defaults", {}) or {})
 
         prov = data.get("provenance", {}) or {}
@@ -640,6 +661,7 @@ class Config:
             devices=devices,
             controls=controls,
             profiles=profiles,
+            pools=pools,
             profiles_defaults=profiles_defaults,
             provenance=provenance,
             database_path=str(db.get("path", "./qbert0g.db")),
@@ -760,6 +782,74 @@ def _parse_profiles(entries: list, seen_ids: set[str]) -> list[ProfileConfig]:
             )
         )
     return profiles
+
+
+def _parse_pools(
+    entries: list, seen_ids: set[str], *, devices: list[DeviceConfig]
+) -> list[PoolConfig]:
+    """Validate the ``pools:`` section (cards served one reply per card).
+
+    A pool id joins the one id namespace of devices, controls and
+    profiles. Its members are configured devices (never a control or a
+    profile: a pool serves cards), and a device belongs to at most one
+    pool, so the count of active replies on a card is the count of one
+    pool's bindings.
+    """
+    if not isinstance(entries, list):
+        raise ConfigError("pools: must be a list of pools")
+    device_ids = {d.id for d in devices}
+    member_of: dict[str, str] = {}
+    pools: list[PoolConfig] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ConfigError("pools: every pool is a mapping with `id` and `devices`")
+        section = f"pools[{entry.get('id', '?')}]"
+        _check_keys(section, entry, {"id", "devices", "active_window_s", "affinity_ttl_s"})
+        if "id" not in entry or "devices" not in entry:
+            raise ConfigError("pools: every pool needs `id` and `devices`")
+        pool_id = str(entry["id"])
+        if pool_id in seen_ids:
+            raise ConfigError(
+                f"{section}: duplicate id {pool_id!r} — devices, controls, profiles "
+                "and pools share one id namespace"
+            )
+        seen_ids.add(pool_id)
+        members = entry["devices"]
+        if not isinstance(members, list) or not members:
+            raise ConfigError(f"{section}: `devices` must be a non-empty list of device ids")
+        members = [str(m) for m in members]
+        if len(set(members)) != len(members):
+            raise ConfigError(f"{section}: `devices` lists a device twice")
+        for member in members:
+            if member not in device_ids:
+                raise ConfigError(
+                    f"{section}: {member!r} is not a configured device (a pool holds cards, "
+                    "never a control, a profile or another pool)"
+                )
+            if member in member_of:
+                raise ConfigError(
+                    f"{section}: device {member!r} is already in pool {member_of[member]!r} "
+                    "(a device belongs to at most one pool)"
+                )
+            member_of[member] = pool_id
+        active_window_s = _positive_seconds(section, "active_window_s", entry, 5.0)
+        affinity_ttl_s = _positive_seconds(section, "affinity_ttl_s", entry, 21600.0)
+        pools.append(
+            PoolConfig(
+                id=pool_id,
+                devices=members,
+                active_window_s=active_window_s,
+                affinity_ttl_s=affinity_ttl_s,
+            )
+        )
+    return pools
+
+
+def _positive_seconds(section: str, key: str, entry: dict, default: float) -> float:
+    value = entry.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ConfigError(f"{section}: `{key}` must be a number of seconds > 0, got {value!r}")
+    return float(value)
 
 
 def _parse_parity_params(section: str, params: dict) -> tuple[tuple[int, ...], int, bool]:
