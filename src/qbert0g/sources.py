@@ -43,6 +43,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from .baseline import BaselineTracker, Observation
 from .config import Config
 from .controls import GENERATOR, NONCE_BYTES, Control, keying_for, make_control
 from .devices import DeviceManager, DeviceState, DeviceStatus
@@ -61,9 +62,9 @@ class DrawContext:
 
     Callers that send no context (the public ``qrng`` service, ``profiles
     pull``, an older client) get the defaults, which select the nonce
-    keying row for a control. ``reference`` and ``device`` are carried
-    for the raw instrument and the card pools; the router does not act
-    on them yet.
+    keying row for a control. ``reference`` is acted on by the gate (the
+    raw instrument); ``device`` is carried for the card pools and not
+    acted on yet.
     """
 
     reply_id: str = ""
@@ -106,6 +107,10 @@ class SourceRead:
     #: "seed" | "reply" | "nonce" when a control served the read; "" for
     #: a card or a profile (a seed sent to either is ignored).
     keying: str = ""
+    #: The serving source's observation when it is tracked (spec 5.4);
+    #: None for an untracked source and for a profile, whose tracked
+    #: inputs carry theirs in their input facts.
+    observation: Observation | None = None
 
 
 @dataclass(frozen=True)
@@ -187,9 +192,21 @@ class SourceRouter:
     model), consistent with the never-start-on-silent-defaults stance.
     """
 
-    def __init__(self, config: Config, devices: DeviceManager) -> None:
+    def __init__(
+        self,
+        config: Config,
+        devices: DeviceManager,
+        *,
+        baseline: BaselineTracker | None = None,
+    ) -> None:
         self._config = config
         self._devices = devices
+        # The raw instrument: every raw read of a tracked source is
+        # observed, devices through the manager's callback (under the
+        # device lock), controls here, right after generation.
+        self.baseline = baseline
+        if baseline is not None:
+            devices.set_observer(self._observe)
         self._controls: dict[str, Control] = {
             ctl.id: make_control(ctl) for ctl in config.controls
         }
@@ -200,6 +217,21 @@ class SourceRouter:
         self.provenance = ProvenanceLog(prov.path, prov.strict, prov.max_bytes, prov.keep_files)
 
     # ── resolution ─────────────────────────────────────────────────────
+
+    def tracks(self, source_id: str) -> bool:
+        """Does *source_id* have a baseline window (a frozen/sliding reference)?"""
+        return self.baseline is not None and self.baseline.tracks(source_id)
+
+    def tracked_sources(self) -> frozenset[str]:
+        """Every source id with a baseline window."""
+        return self.baseline.sources if self.baseline is not None else frozenset()
+
+    def _observe(self, source_id: str, data: bytes) -> Observation | None:
+        """Observe one raw read of *source_id*; None when it is not tracked."""
+        if not self.tracks(source_id):
+            return None
+        assert self.baseline is not None
+        return self.baseline.observe(source_id, data, time.monotonic())
 
     def default_device_id(self) -> str | None:
         """First initialized device — the ``*`` key binding target."""
@@ -307,7 +339,7 @@ class SourceRouter:
     ) -> SourceRead:
         if timeout is None:
             timeout = self._config.server.request_timeout
-        data, serving_id = await self._devices.read_bytes(
+        data, serving_id, observation = await self._devices.read_bytes_observed(
             device_id, num_bytes, timeout=timeout, allowed_devices=allowed_devices
         )
         timestamp_ns = time.time_ns()
@@ -322,6 +354,7 @@ class SourceRouter:
             transform=None,
             inputs=[fact],
             max_pair_skew_ns=None,
+            observation=observation,
         )
 
     def _device_kind(self, device_id: str) -> str:
@@ -336,6 +369,8 @@ class SourceRouter:
         self, control_id: str, num_bytes: int, draw: DrawContext, nonce: bytes
     ) -> SourceRead:
         data, fact = await self._control_bytes(control_id, num_bytes, draw, nonce, seed=draw.seed)
+        # A control's window is over its own draws, in the order they arrive.
+        observation = self._observe(control_id, data)
         return SourceRead(
             data=data,
             source_id=control_id,
@@ -344,6 +379,7 @@ class SourceRouter:
             inputs=[fact],
             max_pair_skew_ns=None,
             keying=fact["keying"],
+            observation=observation,
         )
 
     async def _control_bytes(
@@ -449,6 +485,7 @@ class SourceRouter:
                 raw[input_id], facts[input_id] = await self._control_bytes(
                     input_id, need, draw, nonce
                 )
+                _attach_baseline(facts[input_id], self._observe(input_id, raw[input_id]))
         if timestamp_ns == 0:
             timestamp_ns = time.time_ns()  # pure-PRNG: generation completion time
         return (
@@ -465,7 +502,9 @@ class SourceRouter:
                 data = await self._devices.read_chunk_locked(device_id, need)
                 mono_end = time.monotonic_ns()
                 epoch_ns = time.time_ns()
+                observation = self._devices.observe(device_id, data)  # lock still held
                 fact = self._device_fact(device_id, state, need, mono_ns, mono_end)
+                _attach_baseline(fact, observation)
         except SourceUnavailableError:
             raise
         except Exception as exc:
@@ -507,6 +546,11 @@ class SourceRouter:
                     self._device_fact(i, states[i], need, stamps[i][0], stamps[i][-1])
                     for i in (a_id, b_id)
                 ]
+                # Each side is one raw read of its card, observed while
+                # both locks are still held.
+                for input_id, fact in zip((a_id, b_id), facts, strict=True):
+                    observation = dm.observe(input_id, b"".join(chunks[input_id]))
+                    _attach_baseline(fact, observation)
         except SourceUnavailableError:
             raise
         except Exception as exc:
@@ -569,6 +613,10 @@ class SourceRouter:
             "api_key_id": api_key_id,
             **(draw or NO_CONTEXT).record(),
         }
+        if read.observation is not None:
+            # Every read of a tracked source carries its statistic and
+            # both references, whatever was asked (spec 5.5).
+            record["baseline"] = read.observation.record()
         if extras:
             record.update(extras)
         self.provenance.write(record)
@@ -622,6 +670,12 @@ class SourceRouter:
                 }
             )
         return rows
+
+
+def _attach_baseline(fact: dict, observation: Observation | None) -> None:
+    """A tracked input's statistic and references → its provenance fact."""
+    if observation is not None:
+        fact["baseline"] = observation.record()
 
 
 def _attach_chardev_health(fact: dict, state: DeviceState) -> None:

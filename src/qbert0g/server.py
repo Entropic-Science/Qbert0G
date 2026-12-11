@@ -39,11 +39,16 @@ from dataclasses import dataclass
 import grpc
 from grpc import aio
 
+from .baseline import BaselineTracker
 from .coherence import CoherenceMonitor
 from .config import Config, IntegrationConfig, PurityConfig
 from .database import Database
 from .devices import DeviceManager, DeviceState, DeviceStatus
-from .fingerprint import Fingerprint, load_config_fingerprints
+from .fingerprint import (
+    Fingerprint,
+    load_config_fingerprints,
+    load_reference_fingerprints,
+)
 from .gate import Measurement, RequestGate
 from .integrators import integrate
 from .profiles import CONDITIONING_APPLIED_HEADER
@@ -115,6 +120,33 @@ class QuantumRNGServicer(qrng_pb2_grpc.QuantumRNGServicer):
         )
 
 
+def reference_fields(m: Measurement) -> dict:
+    """EntropyResponse fields 7 to 17 (spec 2.3) of one measurement.
+
+    The statistic and both ``z`` travel whenever a tracked source served
+    a raw request, whatever was asked (R34); ``ref_applied``, ``ref_mean``
+    and ``ref_se`` only when a frozen or sliding reference was asked.
+    """
+    obs = m.observation
+    if obs is None:
+        return {}
+    fields: dict = {
+        "ref_stat": obs.stat,
+        "z_frozen": obs.z_frozen,
+        "has_sliding": obs.has_sliding,
+        "ref_fingerprint_sha256": obs.fingerprint_sha256,
+        "ref_window_draws": obs.window_draws,
+        "ref_window_fill": obs.window_fill,
+        "ref_window_bytes": obs.window_bytes,
+    }
+    if obs.z_sliding is not None:
+        fields["z_sliding"] = obs.z_sliding
+    if m.reference is not None:
+        applied, mean, se = m.reference
+        fields.update(ref_applied=applied, ref_mean=mean, ref_se=se)
+    return fields
+
+
 class EntropyServicer(entropy_service_pb2_grpc.EntropyServiceServicer):
     """The ``qr_entropy.EntropyService`` — qr-sampler's native protocol.
 
@@ -181,6 +213,7 @@ class EntropyServicer(entropy_service_pb2_grpc.EntropyServiceServicer):
             device_id=m.device_id,
             api_level=API_LEVEL,
             keying=m.keying,
+            **reference_fields(m),
         )
 
 
@@ -431,6 +464,7 @@ class QbertServer:
         self.db = Database(config.database_path)
         self.devices = DeviceManager(config)
         self.router: SourceRouter | None = None  # built in start() (controls need model files)
+        self.baseline: BaselineTracker | None = None  # built in start() (fingerprints)
         self.qpi: QpiContext | None = None  # built in start() (fingerprints need files)
         self.coherence_monitor: CoherenceMonitor | None = None  # when coherence.enabled
         self.port: int | None = None  # actual TCP port after start()
@@ -439,6 +473,20 @@ class QbertServer:
     async def start(self) -> None:
         """Connect the DB, initialize devices, bind, and start serving."""
         config = self.config
+
+        # The raw instrument: every reference.sources id needs a version 2
+        # fingerprint, or the server does not start (spec 5.4).
+        # Checked first, before any device or the database is opened.
+        reference_fps = load_reference_fingerprints(config)
+        if reference_fps:
+            self.baseline = BaselineTracker.from_config(config.reference, reference_fps)
+            logger.info(
+                "Raw references: %d tracked source(s) (%s), W=%d, max age %.0fs",
+                len(reference_fps),
+                ",".join(reference_fps),
+                config.reference.window_draws,
+                config.reference.window_max_age_s,
+            )
 
         await self.db.connect(bootstrap_admin_key=config.auth.api_key)
         logger.info("Database connected (%s)", config.database_path)
@@ -474,7 +522,7 @@ class QbertServer:
 
         # Fails loudly on a broken control (e.g. missing Markov model):
         # never start serving with a silently absent experiment arm.
-        self.router = SourceRouter(config, self.devices)
+        self.router = SourceRouter(config, self.devices, baseline=self.baseline)
         logger.info(
             "Source namespace: %d device(s), %d control(s), %d profile(s)",
             len(self.devices.devices),

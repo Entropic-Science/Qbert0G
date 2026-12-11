@@ -65,6 +65,31 @@
 
 ### Added
 
+- **Raw references: frozen and sliding** (`baseline.py`). A raw
+  `EntropyRequest` may set `reference` to `frozen` (the serving source's
+  version 2 fingerprint) or `sliding` (the last `W` reads of that source,
+  none older than `window_max_age_s`, before this one). The response
+  carries `ref_applied`, `ref_mean`, `ref_se`, the draw's byte mean
+  `ref_stat`, both `z_frozen` and `z_sliding`, the fingerprint hash and the
+  window's size, fill and bytes; the statistic and both `z` travel on every
+  raw read of a tracked source, whatever was asked. Until the window holds
+  `W` reads, `sliding` is served as `frozen` (cold start). A reference on a
+  conditioned request is refused with `INVALID_ARGUMENT`; on a source
+  without a window with `FAILED_PRECONDITION`. `ideal` does nothing on the
+  server. Every raw read of a tracked source is observed right after the
+  read, under the device lock: byte-path draws of any mode (a conditioned
+  draw on its raw bytes), PurityService draws, profile inputs and the
+  coherence monitor's reads; nothing is read for the window. Provenance
+  gains `baseline` on every tracked read and `reference` when one was
+  asked. New config section `reference:` (`window_draws`,
+  `window_max_age_s`, `sources`); every id in `sources` needs a version 2
+  fingerprint or the server does not start.
+- **Fingerprint schema 2:** `byte_acf` (lags 1-16), `byte_neff_factor`
+  (cross-checked on load), `draw_sd` (measured scale of the draw mean per
+  size, with its block count), `block_min_entropy_bits`, `device_mode`. A
+  file without `schema` is version 1, loads as before and serves
+  PurityService draws only.
+
 - **Per-request conditioning: `hash_truncate`** — new `conditioning:` config
   section (`allow_request`, `hashes`, `default_hash`, `default_in_bytes`,
   `default_keep_bytes`, `max_in_bytes`; off by default). A byte-path request

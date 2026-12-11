@@ -177,6 +177,20 @@ integration:
   secondaries: []
   sources: ["dragonfly-0"]    # the SOLE draw card — dragonfly-1 is NOT drawable
 
+# The raw instrument (spec 5.4): a baseline window per tracked source, so a
+# raw request may ask `reference: frozen` or `sliding` instead of the ideal
+# byte. Every raw read of a tracked source feeds its window (byte-path draws
+# of any mode, PurityService draws, the coherence monitor's reads); nothing is
+# read for the window's sake. W and the age bound are server settings, never
+# chosen per request. Every id in `sources` needs a VERSION 2 fingerprint
+# (byte_acf, byte_neff_factor, draw_sd, block_min_entropy_bits, device_mode),
+# or the server does not start. Empty until the cards are characterised; then
+#   sources: ["dragonfly-0", "dragonfly-1"]
+reference:
+  window_draws: 4096          # W
+  window_max_age_s: 3600
+  sources: []
+
 # Background block-correlation monitor between the two cards. dragonfly-1
 # appears ONLY here: it is read by the CoherenceMonitor, never served.
 coherence:

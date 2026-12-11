@@ -245,3 +245,33 @@ class TestChardev:
                 dev.start_one_shot(10)
         finally:
             dev.close_comm()
+
+
+class TestReadObserver:
+    """The raw instrument's callback: right after the read, lock still held."""
+
+    async def test_observer_sees_every_read_under_the_lock(self, manager):
+        seen = []
+
+        def observer(device_id, data):
+            seen.append((device_id, len(data), manager.devices[device_id].lock.locked()))
+            return f"obs-{len(seen)}"
+
+        manager.set_observer(observer)
+        data, device_id, observation = await manager.read_bytes_observed("mock-0", 32)
+        assert len(data) == 32 and device_id == "mock-0" and observation == "obs-1"
+        data, device_id = await manager.read_bytes("mock-1", 16)  # streaming device
+        assert seen == [("mock-0", 32, True), ("mock-1", 16, True)]
+
+    async def test_without_observer_nothing_changes(self, manager):
+        data, device_id, observation = await manager.read_bytes_observed("mock-0", 8)
+        assert len(data) == 8 and observation is None
+
+    async def test_observer_failure_never_fails_the_read(self, manager):
+        def observer(device_id, data):
+            raise RuntimeError("bug")
+
+        manager.set_observer(observer)
+        data, device_id, observation = await manager.read_bytes_observed("mock-0", 8)
+        assert len(data) == 8 and observation is None
+        assert manager.devices["mock-0"].status is DeviceStatus.ONLINE

@@ -543,3 +543,65 @@ class TestSharedQrServerConfig:
             raw.setdefault("freshness", {})[guard] = True
             with pytest.raises(ConfigError, match="pooling"):
                 Config.from_dict(raw)
+
+
+class TestReference:
+    """The ``reference:`` section (spec 5.4)."""
+
+    @staticmethod
+    def _cfg(**reference):
+        return Config.from_dict(
+            _minimal(
+                devices=[
+                    {"id": "mock-0", "type": "mock", "fingerprint": "fp0.json"},
+                    {"id": "mock-1", "type": "mock"},
+                ],
+                controls=[
+                    {
+                        "id": "prng-a",
+                        "type": "prng_uniform",
+                        "seed": "0x" + "1" * 32,
+                        "fingerprint": "fpa.json",
+                    }
+                ],
+                reference=reference,
+            )
+        )
+
+    def test_defaults(self):
+        config = Config.from_dict(_minimal())
+        assert config.reference.window_draws == 4096
+        assert config.reference.window_max_age_s == 3600.0
+        assert config.reference.sources == []
+
+    def test_device_and_control_sources(self):
+        config = self._cfg(window_draws=128, window_max_age_s=60, sources=["mock-0", "prng-a"])
+        assert config.reference.window_draws == 128
+        assert config.reference.window_max_age_s == 60.0
+        assert config.reference.sources == ["mock-0", "prng-a"]
+
+    def test_source_without_fingerprint_refused(self):
+        with pytest.raises(ConfigError, match="mock-1.*no `fingerprint:`"):
+            self._cfg(sources=["mock-1"])
+
+    def test_unknown_source_refused(self):
+        with pytest.raises(ConfigError, match="not a configured device or control"):
+            self._cfg(sources=["nope"])
+
+    def test_duplicate_source_refused(self):
+        with pytest.raises(ConfigError, match="duplicate"):
+            self._cfg(sources=["mock-0", "mock-0"])
+
+    @pytest.mark.parametrize("value", [0, -1, 1.5, True, "4096"])
+    def test_bad_window_draws_refused(self, value):
+        with pytest.raises(ConfigError, match="window_draws"):
+            self._cfg(window_draws=value)
+
+    @pytest.mark.parametrize("value", [0, -5, True, "1h"])
+    def test_bad_max_age_refused(self, value):
+        with pytest.raises(ConfigError, match="window_max_age_s"):
+            self._cfg(window_max_age_s=value)
+
+    def test_per_request_window_is_not_a_setting(self):
+        with pytest.raises(ConfigError, match="unknown"):
+            self._cfg(allow_request_window=True)

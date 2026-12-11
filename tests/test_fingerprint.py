@@ -253,3 +253,124 @@ class TestFitScript:
         # every within-dump lagged product is +0.25 => rho ~ +1 (not
         # dragged down by cross-boundary terms).
         assert stored["bit_acf"]["1"] > 0.99
+
+
+# ── schema 2 (spec 5.2) ─────────────────────────────────────────────────────
+
+
+def _write_v2(tmp_path: Path, **overrides) -> Path:
+    from conftest import write_fingerprint_v2
+
+    path = Path(write_fingerprint_v2(tmp_path, "dragonfly-0"))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.update(overrides)
+    for key in [k for k, v in overrides.items() if v is None]:
+        del data[key]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+class TestSchema2:
+    def test_version_1_file_loads_as_today(self, tmp_path):
+        fp, _ = load_fingerprint(str(_write(tmp_path)))
+        assert fp.schema == 1 and not fp.serves_reference
+        assert fp.byte_acf == {} and fp.byte_neff_factor is None
+        with pytest.raises(ValueError, match="version 2"):
+            fp.sd(4800)
+
+    def test_version_2_file_loads(self, tmp_path):
+        acf = {str(lag): 0.0 for lag in range(1, 17)}
+        acf["1"], acf["2"] = 0.04, 0.01
+        fp, _ = load_fingerprint(
+            str(
+                _write_v2(
+                    tmp_path,
+                    byte_acf=acf,
+                    byte_neff_factor=1 / 1.1,
+                    draw_sd={"4800": {"sd": 1.1, "blocks": 500}},
+                    device_mode="raw",
+                )
+            )
+        )
+        assert fp.schema == 2 and fp.serves_reference
+        assert fp.byte_acf[1] == 0.04 and len(fp.byte_acf) == 16
+        assert fp.byte_neff_factor == pytest.approx(1 / 1.1)
+        assert fp.draw_sd[4800].sd == 1.1 and fp.draw_sd[4800].blocks == 500
+        assert fp.block_min_entropy_bits == 47.5
+        assert fp.device_mode == "raw"
+        # neff_factor (bit lags) still serves bit_z, unchanged.
+        assert fp.neff_factor == 1.0
+
+    def test_sd_measured_then_model(self, tmp_path):
+        fp, _ = load_fingerprint(
+            str(_write_v2(tmp_path, draw_sd={"4800": {"sd": 1.2, "blocks": 900}}))
+        )
+        assert fp.sd(4800) == 1.2
+        assert fp.sd(12800) == pytest.approx(fp.byte_std / (12800**0.5))
+
+    def test_byte_neff_cross_checked(self, tmp_path):
+        with pytest.raises(ConfigError, match="byte_neff_factor.*does not match"):
+            load_fingerprint(str(_write_v2(tmp_path, byte_neff_factor=0.9)))
+
+    def test_byte_acf_needs_lags_1_to_16(self, tmp_path):
+        acf = {str(lag): 0.0 for lag in range(1, 16)}
+        with pytest.raises(ConfigError, match="lags 1 to 16"):
+            load_fingerprint(str(_write_v2(tmp_path, byte_acf=acf)))
+
+    @pytest.mark.parametrize(
+        "key", ["byte_acf", "byte_neff_factor", "draw_sd", "block_min_entropy_bits", "device_mode"]
+    )
+    def test_version_2_key_missing(self, tmp_path, key):
+        with pytest.raises(ConfigError, match=f"missing key.*{key}"):
+            load_fingerprint(str(_write_v2(tmp_path, **{key: None})))
+
+    def test_version_2_key_in_a_version_1_file_refused(self, tmp_path):
+        with pytest.raises(ConfigError, match="unknown key.*byte_acf"):
+            load_fingerprint(str(_write(tmp_path, byte_acf={"1": 0.0})))
+
+    @pytest.mark.parametrize("schema", [0, 3, "2", True])
+    def test_unknown_schema_refused(self, tmp_path, schema):
+        with pytest.raises(ConfigError, match="schema"):
+            load_fingerprint(str(_write_v2(tmp_path, schema=schema)))
+
+    @pytest.mark.parametrize(
+        "draw_sd",
+        [
+            {"4800": 1.2},
+            {"4800": {"sd": 0.0, "blocks": 10}},
+            {"4800": {"sd": 1.0, "blocks": 1}},
+            {"x": {"sd": 1.0, "blocks": 10}},
+            [1.0],
+        ],
+    )
+    def test_bad_draw_sd_refused(self, tmp_path, draw_sd):
+        with pytest.raises(ConfigError, match="draw_sd"):
+            load_fingerprint(str(_write_v2(tmp_path, draw_sd=draw_sd)))
+
+    def test_reference_sources_need_version_2(self, tmp_path):
+        from qbert0g.fingerprint import load_reference_fingerprints
+
+        config = Config.from_dict(
+            {
+                "devices": [
+                    {"id": "d0", "type": "mock", "fingerprint": str(_write(tmp_path))},
+                ],
+                "reference": {"sources": ["d0"]},
+            }
+        )
+        with pytest.raises(ConfigError, match="needs a version 2 fingerprint"):
+            load_reference_fingerprints(config)
+
+    def test_reference_sources_load(self, tmp_path):
+        from qbert0g.fingerprint import load_reference_fingerprints
+
+        config = Config.from_dict(
+            {
+                "devices": [
+                    {"id": "d0", "type": "mock", "fingerprint": str(_write_v2(tmp_path))},
+                ],
+                "reference": {"sources": ["d0"]},
+            }
+        )
+        loaded = load_reference_fingerprints(config)
+        assert loaded["d0"][0].schema == 2

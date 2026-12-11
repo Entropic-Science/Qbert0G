@@ -358,6 +358,27 @@ class ConditioningConfig:
         return self.keys == "any" or key in self.keys
 
 
+#: Raw references a request may name (spec 2.1). ``ideal`` does nothing on
+#: the server; ``frozen`` and ``sliding`` need a tracked source.
+RAW_REFERENCES = ("ideal", "frozen", "sliding")
+
+
+@dataclass
+class ReferenceConfig:
+    """The raw instrument's references (spec 5.4): one window per tracked source.
+
+    ``window_draws`` (W) and ``window_max_age_s`` bound the sliding
+    window; both are server settings, never chosen per request. Every id
+    in ``sources`` is a device or control with a version 2 fingerprint
+    (checked at server start), and only those sources can serve a
+    ``frozen`` or ``sliding`` reference.
+    """
+
+    window_draws: int = 4096  # W
+    window_max_age_s: float = 3600.0
+    sources: list[str] = field(default_factory=list)
+
+
 @dataclass
 class PurityConfig:
     """Purity-taxonomy serve-time knobs (purity.py)."""
@@ -384,6 +405,7 @@ class Config:
     coherence: CoherenceConfig = field(default_factory=CoherenceConfig)
     purity: PurityConfig = field(default_factory=PurityConfig)
     conditioning: ConditioningConfig = field(default_factory=ConditioningConfig)
+    reference: ReferenceConfig = field(default_factory=ReferenceConfig)
 
     def qcc_mode_for(self, device: DeviceConfig) -> int:
         """The qcc-cli ``-P`` integer for *device* (override or global)."""
@@ -430,6 +452,7 @@ class Config:
                 "coherence",
                 "purity",
                 "conditioning",
+                "reference",
             },
         )
 
@@ -604,6 +627,9 @@ class Config:
         )
         purity = _parse_purity(data.get("purity", {}) or {})
         conditioning = _parse_conditioning(data.get("conditioning", {}) or {})
+        reference = _parse_reference(
+            data.get("reference", {}) or {}, devices=devices, controls=controls
+        )
 
         return cls(
             server=server,
@@ -621,6 +647,7 @@ class Config:
             coherence=coherence,
             purity=purity,
             conditioning=conditioning,
+            reference=reference,
         )
 
 
@@ -913,6 +940,51 @@ def _parse_coherence(
                     "(the null distribution runs over PRNG controls only)"
                 )
     return coherence
+
+
+def _parse_reference(
+    data: dict, *, devices: list[DeviceConfig], controls: list[ControlConfig]
+) -> ReferenceConfig:
+    """Validate the ``reference:`` section (the raw instrument, spec 5.4).
+
+    Structural checks only: each source is a configured device or control
+    that declares a ``fingerprint:`` path. That the file is version 2 is
+    checked when the server starts (fingerprint.load_reference_fingerprints).
+    """
+    _check_keys("reference", data, {"window_draws", "window_max_age_s", "sources"})
+    window_draws = data.get("window_draws", 4096)
+    if isinstance(window_draws, bool) or not isinstance(window_draws, int) or window_draws < 1:
+        raise ConfigError(
+            f"reference: `window_draws` must be an integer >= 1, got {window_draws!r}"
+        )
+    max_age = data.get("window_max_age_s", 3600.0)
+    if isinstance(max_age, bool) or not isinstance(max_age, (int, float)) or max_age <= 0:
+        raise ConfigError(f"reference: `window_max_age_s` must be > 0, got {max_age!r}")
+    sources = data.get("sources", []) or []
+    if not isinstance(sources, list):
+        raise ConfigError("reference: `sources` must be a list of device or control ids")
+    fingerprint_by_id = {d.id: d.fingerprint for d in devices}
+    fingerprint_by_id.update({c.id: c.fingerprint for c in controls})
+    seen: set[str] = set()
+    for source_id in sources:
+        if source_id in seen:
+            raise ConfigError(f"reference: duplicate sources entry {source_id!r}")
+        seen.add(source_id)
+        if source_id not in fingerprint_by_id:
+            raise ConfigError(
+                f"reference: sources entry {source_id!r} is not a configured device "
+                "or control (a reference belongs to the source that served the draw)"
+            )
+        if not fingerprint_by_id[source_id]:
+            raise ConfigError(
+                f"reference: sources entry {source_id!r} has no `fingerprint:` path — "
+                "a tracked source needs a version 2 fingerprint"
+            )
+    return ReferenceConfig(
+        window_draws=window_draws,
+        window_max_age_s=float(max_age),
+        sources=[str(s) for s in sources],
+    )
 
 
 def _parse_purity(data: dict) -> PurityConfig:

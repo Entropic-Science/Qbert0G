@@ -37,6 +37,7 @@ import logging
 import os
 import subprocess
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
@@ -195,12 +196,22 @@ class DeviceState:
         return ONE_SHOT_LIMITS.get(self.config.type, _UNBOUNDED_ONESHOT_LIMIT)
 
 
+#: Called with ``(device_id, raw bytes)`` right after a read, while the
+#: device lock is held; returns the read's observation, or None when the
+#: device is not tracked (spec 5.4).
+ReadObserver = Callable[[str, bytes], Any]
+
+
 class DeviceManager:
     """Owns device connections, locking, failover and read routing.
 
     Each device has a mutex so bytes are never served to two requests
     simultaneously. Requests route primary -> same type -> other types
     (when ``server.failover_enabled``).
+
+    A read observer (:meth:`set_observer`) sees every raw read, right
+    after it and while the lock is still held, so the order it sees is
+    the order of the reads. It never causes a read.
     """
 
     def __init__(self, config: Config) -> None:
@@ -211,6 +222,29 @@ class DeviceManager:
         # Dedicated executor for device I/O — separate from the loop's
         # default executor so shutdown never waits on a stuck device thread.
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="qbert0g-device")
+        self._observer: ReadObserver | None = None
+
+    # ── read observer (the raw instrument's window, spec 5.4) ──────────
+
+    def set_observer(self, observer: ReadObserver | None) -> None:
+        """Install the callback every raw read is reported to."""
+        self._observer = observer
+
+    def observe(self, device_id: str, data: bytes) -> Any:
+        """Report one completed raw read; the caller holds the device lock.
+
+        Returns the observer's result (None without an observer). An
+        observer failure is logged and never fails the read: the bytes
+        were measured, and a request that needs the observation refuses
+        on its absence.
+        """
+        if self._observer is None:
+            return None
+        try:
+            return self._observer(device_id, data)
+        except Exception as exc:
+            logger.error("Read observer failed for %s: %s", device_id, exc)
+            return None
 
     # ── lifecycle ──────────────────────────────────────────────────────
 
@@ -532,9 +566,28 @@ class DeviceManager:
         *,
         allowed_devices: set[str] | None = None,
     ) -> tuple[bytes, str]:
+        """Read bytes with failover routing: ``(data, serving_device_id)``.
+
+        See :meth:`read_bytes_observed`, which also returns the observation.
+        """
+        data, device_id, _observation = await self.read_bytes_observed(
+            primary_device_id, num_bytes, timeout, allowed_devices=allowed_devices
+        )
+        return data, device_id
+
+    async def read_bytes_observed(
+        self,
+        primary_device_id: str,
+        num_bytes: int,
+        timeout: float = 5.0,
+        *,
+        allowed_devices: set[str] | None = None,
+    ) -> tuple[bytes, str, Any]:
         """Read bytes with failover routing.
 
-        Returns ``(data, serving_device_id)``. Raises ``TimeoutError``
+        Returns ``(data, serving_device_id, observation)``; the read is
+        reported to the observer while the lock is held, and
+        *observation* is what it returned. Raises ``TimeoutError``
         when no device becomes available within *timeout* seconds.
 
         ``allowed_devices`` (when given) restricts the failover order to
@@ -566,10 +619,11 @@ class DeviceManager:
                         state.status = DeviceStatus.BUSY
                         try:
                             data = await self._read_from_device(device_id, num_bytes)
+                            observation = self.observe(device_id, data)
                             state.bytes_served += num_bytes
                             state.requests_served += 1
                             state.last_request_time = time.time()
-                            return data, device_id
+                            return data, device_id, observation
                         finally:
                             if state.status == DeviceStatus.BUSY:
                                 state.status = DeviceStatus.ONLINE

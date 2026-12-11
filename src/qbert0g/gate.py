@@ -19,7 +19,8 @@ from dataclasses import dataclass
 
 import grpc
 
-from .config import Config
+from .baseline import Observation
+from .config import RAW_REFERENCES, Config
 from .database import Database
 from .profiles import (
     CONDITIONING_HEADER,
@@ -72,6 +73,13 @@ class Measurement:
     #: How a control keyed the draw ("seed" | "reply" | "nonce"); "" when
     #: a card or a profile served (a seed sent to either is ignored).
     keying: str = ""
+    #: The raw draw's observation (statistic, both references) when a
+    #: tracked source served a RAW request; None otherwise. A conditioned
+    #: draw is observed too, but its statistic describes the raw bytes,
+    #: not the served ones, so it does not travel in the response.
+    observation: Observation | None = None
+    #: ``(applied, mean, se)`` when the request asked frozen or sliding.
+    reference: tuple[str, float, float] | None = None
 
 
 class RequestGate:
@@ -171,6 +179,23 @@ class RequestGate:
                 "applies to the byte path (EntropyService / QuantumRNG)",
             )
 
+        # ── raw reference (spec 5.5) ────────────────────────────────────
+        if draw.reference and draw.reference not in RAW_REFERENCES:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"reference must be one of {', '.join(RAW_REFERENCES)} (empty means "
+                f"ideal), got {draw.reference!r}",
+            )
+        # ``ideal`` does nothing on the server: the engine compares with
+        # the fair byte, as before references existed.
+        referenced = draw.reference in ("frozen", "sliding")
+        if referenced and not conditioning.is_raw:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"reference {draw.reference!r} applies to raw draws only, and this "
+                f"request asked conditioning {conditioning.canonical()}",
+            )
+
         # ── byte caps ───────────────────────────────────────────────────
         if num_bytes < 1:
             await context.abort(
@@ -232,6 +257,18 @@ class RequestGate:
         allowed_devices = (
             set(config.integration.sources) if protocol == "qr_purity" else None
         )
+        if referenced:
+            # The reference belongs to the source that serves the draw
+            # (R33): only a tracked source may serve it, and failover may
+            # only reach another tracked source.
+            if not self._router.tracks(primary_source):
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"reference {draw.reference!r} needs a source with a baseline window "
+                    f"(reference.sources); {primary_source!r} has none",
+                )
+            tracked = set(self._router.tracked_sources())
+            allowed_devices = tracked if allowed_devices is None else allowed_devices & tracked
         try:
             read = await self._router.read(
                 primary_source,
@@ -250,6 +287,16 @@ class RequestGate:
         except Exception as exc:
             logger.error("Source error: %s", exc)
             await context.abort(grpc.StatusCode.UNAVAILABLE, f"Source error: {exc}")
+
+        reference: tuple[str, float, float] | None = None
+        if referenced:
+            if read.observation is None:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"reference {draw.reference!r} needs a source with a baseline window "
+                    f"(reference.sources); {read.source_id!r} has none",
+                )
+            reference = read.observation.reference(draw.reference)
 
         timestamp_ns = read.timestamp_ns if self._config.freshness.emit_generation_timestamp else 0
 
@@ -270,6 +317,17 @@ class RequestGate:
             extras = {
                 **(extras or {}),
                 "conditioning": conditioning.provenance(read.data, bytes(served)),
+            }
+        if reference is not None:
+            applied, ref_mean, ref_se = reference
+            extras = {
+                **(extras or {}),
+                "reference": {
+                    "asked": draw.reference,
+                    "applied": applied,
+                    "mean": ref_mean,
+                    "se": ref_se,
+                },
             }
 
         try:
@@ -295,6 +353,8 @@ class RequestGate:
                 conditioning.canonical() if CONDITIONING_HEADER in metadata else None
             ),
             keying=read.keying,
+            observation=read.observation if conditioning.is_raw else None,
+            reference=reference,
         )
 
     async def end_of_reply(self, context: grpc.aio.ServicerContext, reply_id: str) -> None:
