@@ -752,10 +752,16 @@ class SourceRouter:
         self.provenance.write(record)
         return record
 
-    # ── introspection (CLI `sources list`) ──────────────────────────────
+    # ── introspection (CLI `sources list --probe`) ───────────────────────
 
     def describe(self) -> list[dict]:
-        """One row per source: id, kind, transform, inputs, availability."""
+        """One row per source: id, kind, transform, inputs, availability.
+
+        Availability is the state of the devices this router's manager has
+        OPENED. A card allows one reader, so only a process that may open
+        the cards asks this: the daemon, or the CLI while no daemon runs.
+        :func:`describe_config` lists the same namespace without a device.
+        """
         rows = []
         for device_id, state in self._devices.devices.items():
             rows.append(
@@ -821,6 +827,62 @@ class SourceRouter:
                 }
             )
         return rows
+
+
+#: The availability column of :func:`describe_config`: nothing was opened.
+NOT_PROBED = "configured (not probed)"
+
+
+def describe_config(config: Config) -> list[dict]:
+    """The source namespace from the config alone: no device is opened.
+
+    The rows of :meth:`SourceRouter.describe` (id, kind, transform,
+    inputs) for every enabled device, control, pool and profile. The
+    availability column says only that the source is configured: whether
+    a card answers is known to the process that holds it open.
+    """
+    rows = [
+        {
+            "id": dev.id,
+            "kind": "mock" if dev.type == "mock" else "quantum",
+            "transform": "",
+            "inputs": "",
+            "availability": NOT_PROBED,
+        }
+        for dev in config.devices
+        if dev.enabled
+    ]
+    rows += [
+        {
+            "id": ctl.id,
+            "kind": "prng",
+            "transform": ctl.type,
+            "inputs": "",
+            "availability": NOT_PROBED,
+        }
+        for ctl in config.controls
+    ]
+    rows += [
+        {
+            "id": pool.id,
+            "kind": "pool",
+            "transform": "",
+            "inputs": ",".join(pool.devices),
+            "availability": NOT_PROBED,
+        }
+        for pool in config.pools
+    ]
+    rows += [
+        {
+            "id": prof.id,
+            "kind": "profile",
+            "transform": prof.transform,
+            "inputs": ",".join(prof.inputs),
+            "availability": NOT_PROBED,
+        }
+        for prof in config.profiles
+    ]
+    return rows
 
 
 def _attach_baseline(fact: dict, observation: Observation | None) -> None:

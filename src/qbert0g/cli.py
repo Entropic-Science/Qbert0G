@@ -8,8 +8,10 @@ Subcommands:
   source id: device, PRNG control, profile, or pool of cards.
 - ``qbert0g check-config [--config PATH]`` — validate the config file
   and print the resolved shape without starting anything.
-- ``qbert0g sources list`` — every source in the namespace (devices, pools,
-  controls, profiles) with kind, transform, inputs and availability.
+- ``qbert0g sources list [--probe]`` — every source in the namespace
+  (devices, pools, controls, profiles) with kind, transform and inputs,
+  from the config alone. ``--probe`` opens the devices and adds their
+  availability: only while no daemon runs (a card allows one reader).
 - ``qbert0g sources watch --ids A[,B]`` — live bitstream viewer for
   eyeballing generation-vs-display timing and cross-device synchrony
   of the raw streams feeding an xnor gate. Reads go through the exact
@@ -239,10 +241,15 @@ async def _with_router(config: Config, fn) -> None:
 
 
 async def _run_sources_list(args: argparse.Namespace) -> None:
+    """The source namespace; the devices are opened only with ``--probe``.
+
+    A card allows one reader, and its error bits clear when read: beside
+    a running daemon this command must not touch a device node. Without
+    ``--probe`` it prints what the config names.
+    """
     config = Config.load(args.config)
 
-    async def _list(router) -> None:
-        rows = router.describe()
+    def _print(rows: list[dict]) -> None:
         print(f"{'ID':<24}  {'KIND':<8}  {'TRANSFORM':<12}  {'INPUTS':<32}  AVAILABILITY")
         print("-" * 100)
         for row in rows:
@@ -250,6 +257,15 @@ async def _run_sources_list(args: argparse.Namespace) -> None:
                 f"{row['id']:<24}  {row['kind']:<8}  {row['transform']:<12}  "
                 f"{row['inputs']:<32}  {row['availability']}"
             )
+
+    if not args.probe:
+        from .sources import describe_config  # deferred: the router's imports are heavy
+
+        _print(describe_config(config))
+        return
+
+    async def _list(router) -> None:
+        _print(router.describe())
 
     await _with_router(config, _list)
 
@@ -668,7 +684,10 @@ def _cmd_check_config(args: argparse.Namespace) -> None:
     print("Config OK.")
     print(f"  listen:           {config.server.listen or '(disabled)'}")
     print(f"  unix_socket:      {config.server.unix_socket or '(disabled)'}")
-    print(f"  database:         {config.database_path}")
+    print(
+        f"  database:         {config.database_path} "
+        f"(synced every {config.database_sync_interval:g}s)"
+    )
     print(f"  post_processing:  {config.post_processing_mode}")
     print(f"  flush_on_request: {config.freshness.flush_device_buffer}")
     print(f"  auth header:      {config.auth.header}")
@@ -760,8 +779,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_sources = sub.add_parser("sources", help="Inspect the source namespace")
     p_sources.add_argument("--config", help="Path to config.yaml")
     sources_sub = p_sources.add_subparsers(dest="sources_command", required=True)
-    sources_sub.add_parser(
-        "list", help="List all devices, controls and profiles with availability"
+    p_list = sources_sub.add_parser(
+        "list",
+        help="List all devices, pools, controls and profiles (from the config; "
+        "no device is opened)",
+    )
+    p_list.add_argument(
+        "--probe",
+        action="store_true",
+        help="Open the devices and report their availability. Only while NO daemon "
+        "runs: a card allows one reader, and its error bits clear when read",
     )
     p_describe = sources_sub.add_parser(
         "describe",

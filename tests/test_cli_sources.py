@@ -95,13 +95,37 @@ def _write_draw_config(tmp_path: Path) -> tuple[Path, Path]:
 class TestSourcesList:
     def test_lists_all_kinds_with_availability(self, tmp_path, capsys):
         config = _write_config(tmp_path)
-        main(["sources", "--config", str(config), "list"])
+        main(["sources", "--config", str(config), "list", "--probe"])
         out = capsys.readouterr().out
         assert "mock-0" in out and "mock" in out
         assert "prng-a" in out and "prng" in out
         assert "pp-match" in out and "xnor" in out and "prng-a,prng-b" in out
         assert "ready" in out and "online" in out
         assert "cards" in out and "pool" in out and "mock-0,mock-1" in out
+
+    def test_without_probe_no_device_is_opened(self, tmp_path, capsys, monkeypatch):
+        """Beside a running daemon the command must not touch a device node.
+
+        A card allows one reader (the open fails with "Device or resource
+        busy") and its error bits clear when read, so the listing comes
+        from the config alone.
+        """
+        from qbert0g.devices import DeviceManager
+
+        async def opened(self):
+            raise AssertionError("sources list opened the devices")
+
+        monkeypatch.setattr(DeviceManager, "initialize", opened)
+        config = _write_config(tmp_path)
+        main(["sources", "--config", str(config), "list"])
+        out = capsys.readouterr().out
+        rows = {line.split()[0]: line for line in out.splitlines()[2:]}
+        assert set(rows) == {"mock-0", "mock-1", "prng-a", "prng-b", "cards", "pp-match",
+                             "raw-mock"}
+        assert all("configured (not probed)" in line for line in rows.values())
+        assert "mock-0,mock-1" in rows["cards"] and "pool" in rows["cards"]
+        assert "xnor" in rows["pp-match"] and "prng-a,prng-b" in rows["pp-match"]
+        assert "prng_uniform" in rows["prng-a"]
 
 
 class TestProfilesPull:
