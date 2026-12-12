@@ -39,8 +39,9 @@ extractor without its chaining.
   different block gives an unrelated output.
 - What it cannot hear: a shift of the raw byte mean as a shift of the served
   mean. The served bytes are uniform whatever the card's bias and drift, so
-  the amplifier compares them with the ideal byte (127.5 and `255/sqrt(12)`)
-  and needs no reference of the card.
+  the amplifier compares them with the ideal byte (mean 127.5, standard
+  deviation `sqrt((256^2 - 1)/12)` = 73.900) and needs no reference of the
+  card.
 
 **Raw.** The raw bytes go to the amplifier as they were measured. A shift of
 the raw byte mean reaches `M`, and so `u`, directly. The card is not an ideal
@@ -55,8 +56,10 @@ server knows which card served a read at the moment it serves it, and only
 the server sees every read of a card.
 
 - **ideal**: nothing happens on the server. The engine compares with 127.5
-  and `255/sqrt(12)`. This is what raw meant before references existed, and
-  what an old study file still means.
+  and `sqrt((256^2 - 1)/12)` = 73.900, the mean and standard deviation of one
+  uniform byte. (Until December 2026 the engine's deviation was `255/sqrt(12)`
+  = 73.612, which made every `z` 0.39% too large.) This is what raw meant
+  before references existed, and what an old study file still means.
 - **frozen**: the serving card's characterised baseline, from its version 2
   fingerprint:
 
