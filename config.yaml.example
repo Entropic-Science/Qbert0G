@@ -17,6 +17,14 @@ server:
 # ── Database (API keys + usage tracking) ─────────────────────────────────────
 database:
   path: "./qbert0g.db"
+  # A request never waits for this file. The daemon holds the keys and
+  # today's usage in memory and, every sync_interval seconds (and when it
+  # stops), writes the usage it counted in one transaction and reads the
+  # keys again. So a change made with `qbert0g keys` reaches a running
+  # daemon within one interval (a new key works at once), and a daemon that
+  # is killed loses the usage counts of at most one interval. Above 0, at
+  # most 60.
+  sync_interval: 2.0
 
 # ── API-key auth ─────────────────────────────────────────────────────────────
 auth:

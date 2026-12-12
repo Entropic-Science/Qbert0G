@@ -39,6 +39,7 @@ from dataclasses import dataclass
 import grpc
 from grpc import aio
 
+from .accounting import Accounting
 from .baseline import BaselineTracker
 from .coherence import CoherenceMonitor
 from .config import Config, IntegrationConfig, PurityConfig
@@ -459,9 +460,12 @@ class QbertServer:
     server on an ephemeral port without signal handling.
     """
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, db: Database | None = None) -> None:
         self.config = config
-        self.db = Database(config.database_path)
+        # *db* lets a test hand in a database double (a slow or a failing disk).
+        self.db = db or Database(config.database_path)
+        # Keys and usage as the requests see them (in memory); started in start().
+        self.accounting = Accounting(self.db, config.database_sync_interval)
         self.devices = DeviceManager(config)
         self.router: SourceRouter | None = None  # built in start() (controls need model files)
         self.baseline: BaselineTracker | None = None  # built in start() (fingerprints)
@@ -537,7 +541,12 @@ class QbertServer:
                 ("grpc.max_receive_message_length", config.server.max_message_size),
             ]
         )
-        gate = RequestGate(config, self.db, self.router)
+        await self.accounting.start()
+        logger.info(
+            "Keys and usage are held in memory and synced with the database every %.1fs",
+            config.database_sync_interval,
+        )
+        gate = RequestGate(config, self.accounting, self.router)
         qrng_pb2_grpc.add_QuantumRNGServicer_to_server(QuantumRNGServicer(gate), server)
         entropy_service_pb2_grpc.add_EntropyServiceServicer_to_server(
             EntropyServicer(gate), server
@@ -585,7 +594,11 @@ class QbertServer:
         logger.info("gRPC server started (QuantumRNG + EntropyService + PurityService)")
 
     async def stop(self, grace: float | None = None) -> None:
-        """Stop serving, shut devices down, close the database."""
+        """Stop serving, write the usage counted in memory, shut devices down, close the database.
+
+        The usage is written right after the last request, before the
+        devices: a device that hangs on the way down must not cost it.
+        """
         if grace is None:
             grace = self.config.server.request_timeout
         if self.coherence_monitor is not None:
@@ -593,6 +606,7 @@ class QbertServer:
         if self._server is not None:
             await self._server.stop(grace=grace)
             self._server = None
+        await self.accounting.stop()
         await self.devices.shutdown()
         await self.db.disconnect()
 

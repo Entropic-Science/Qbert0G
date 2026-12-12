@@ -604,3 +604,26 @@ class TestReference:
     def test_per_request_window_is_not_a_setting(self):
         with pytest.raises(ConfigError, match="unknown"):
             self._cfg(allow_request_window=True)
+
+
+class TestDatabase:
+    def test_defaults(self):
+        config = Config.from_dict(_minimal())
+        assert config.database_path == "./qbert0g.db"
+        assert config.database_sync_interval == 2.0
+
+    def test_overrides(self):
+        config = Config.from_dict(
+            _minimal(database={"path": "/var/lib/qbert0g/k.db", "sync_interval": 0.5})
+        )
+        assert config.database_path == "/var/lib/qbert0g/k.db"
+        assert config.database_sync_interval == 0.5
+
+    @pytest.mark.parametrize("value", [0, -1, 60.5, 3600])
+    def test_sync_interval_out_of_range_rejected(self, value):
+        with pytest.raises(ConfigError, match="sync_interval"):
+            Config.from_dict(_minimal(database={"sync_interval": value}))
+
+    def test_unknown_key_rejected(self):
+        with pytest.raises(ConfigError, match="unknown key"):
+            Config.from_dict(_minimal(database={"synchronous": "normal"}))

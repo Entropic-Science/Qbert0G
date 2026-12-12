@@ -236,7 +236,7 @@ class TestRequestGateReuse:
                 purity_service_pb2.DrawRequest(block_bytes=4096), metadata=METADATA
             )
         key = await draw_server.db.validate_api_key(ADMIN_KEY)
-        usage = await draw_server.db.get_usage_today(key["id"])
+        usage = draw_server.accounting.usage_today(key["id"])
         assert usage["bytes_served"] == 4096
         assert usage["requests"] == 1
 
