@@ -363,11 +363,21 @@ class TestReadWaiting:
             await manager.read_waiting("mock-0", 8, rank=rank)
             order.append(tag)
 
+        async def until_waiting(count: int) -> None:
+            # On Python 3.11 ``asyncio.wait_for`` runs the wait in a task of
+            # its own, so a reader is in the queue one loop turn later than
+            # on 3.12. Wait until it is, whatever the version.
+            for _ in range(10):
+                if state.lock.waiting() == count:
+                    return
+                await asyncio.sleep(0)
+            raise AssertionError(f"{count} reader(s) never queued on the lock")
+
         await state.lock.acquire()
         research = asyncio.create_task(read("research", 1))
-        await asyncio.sleep(0)
+        await until_waiting(1)
         interactive = asyncio.create_task(read("interactive", 0))
-        await asyncio.sleep(0)
+        await until_waiting(2)
         state.lock.release()
         await asyncio.gather(research, interactive)
         assert order == ["interactive", "research"]

@@ -196,10 +196,12 @@ class TestPairedSkew:
         manager = DeviceManager(config)
         await manager.initialize()
         try:
-            # Delay one device so every chunk pair has measurable skew.
+            # Delay one device so every chunk pair has measurable skew. The
+            # delay is longer than one tick of the coarsest monotonic clock
+            # the tests run on (15.6 ms on Windows), or the skew reads as 0.
             slow = manager.devices["mock-1"].driver
             real = slow.start_one_shot
-            slow.start_one_shot = lambda n: (time.sleep(0.002), real(n))[1]
+            slow.start_one_shot = lambda n: (time.sleep(0.05), real(n))[1]
             router = SourceRouter(config, manager)
             with caplog.at_level(logging.WARNING, logger="qbert0g.sources"):
                 read = await router.read("qq-mock", 64)
