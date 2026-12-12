@@ -12,7 +12,7 @@ A gRPC service that streams **freshly measured quantum noise** from Crypta Labs 
 - **The QPI layer** — per-source frozen statistical fingerprints, baseline-referenced integration statistics, a purity/integrity taxonomy on every draw, and a background cross-device coherence monitor. See [The QPI layer](#the-qpi-layer-purity-integrity-and-integrated-draws).
 - **Low latency and efficient on the wire** — gRPC over HTTP/2; optional UNIX-domain-socket binding for co-located clients.
 - **Per-request provenance** — responses carry `device_id` and a measurement timestamp so samples can be attributed and reproduced in datasets.
-- **Selectable post-processing** — `raw` (zero post-processing), `sha256`, or `raw_samples`, globally or per device.
+- **Raw device mode** — `raw` (Crypta Labs mode 1, the default) or `raw_samples`, globally or per device. The card's own whitening mode is not offered; conditioning is chosen per request (AES-128, below).
 - **Device failover** — automatic fallback across configured devices.
 - **API key management** — per-key rate limits, daily byte caps, and per-request byte caps, tracked in SQLite; managed via `qbert0g keys`.
 - **Mock device type** — run the full server without hardware (`os.urandom`, loudly labelled NOT quantum) for development and CI.
@@ -141,35 +141,64 @@ the **same id namespace** (API keys bind to any of them):
   (seeded-PRNG-chosen contiguous windows of a frozen recorded device pool,
   `scripts/record_pool.py` — the matched control for a raw stream that is
   not uniform, since a window keeps the card's byte distribution and its
-  within-block correlation). Seeds are required, so every served block is
-  regenerable offline from `(id, seed, stream_offset_bytes)` (for
-  `prng_resample`: `(pool, seed, draw_index, n)`).
+  within-block correlation). A control holds no state between draws: a
+  draw is a pure function of a key and the token's position, keyed by the
+  request's seed, by the control's seed and the reply id, or by a nonce
+  drawn for the request. Every served block is regenerable offline from
+  its provenance record (`scripts/conditioning_check.py replay`).
 - **Profiles** (`profiles:`) — named deterministic transforms over devices
   and/or controls: `identity`, `xnor` (agreement stream), `parity` (tapped
   XOR decimation). Typical arms: `qq-match` (xnor of two quantum cards),
   `qp-match` (quantum vs fitted control), `pp-match` (control vs control).
 
-### Raw or hashed, per request
+### Raw or AES-128, per request
 
 The daemon measures and serves **raw** bytes. A byte-path caller that needs
-uniform bytes can ask for `hash_truncate` on a single request by adding gRPC
-metadata (enabled by `conditioning.allow_request: true`):
+uniform bytes can ask for `aes128` on a single request by adding gRPC
+metadata (enabled by `conditioning.allow_request: true`, the default):
 
 | Metadata key | Meaning | Default |
 |---|---|---|
-| `qr-conditioning` | `raw` or `hash_truncate` | `raw` |
-| `qr-conditioning-hash` | `sha256`, `sha512`, `sha3_256`, `blake2b` | `sha256` |
-| `qr-conditioning-in-bytes` | raw bytes hashed per digest | 128 |
-| `qr-conditioning-keep-bytes` | leading digest bytes kept | 16 |
+| `qr-conditioning` | `raw` or `aes128` | `raw` |
+| `qr-conditioning-key` | the AES-128 key, 32 hex characters (public) | `00000000000000000000000000000000` |
+| `qr-conditioning-discard-bits` | bits discarded per 16-byte block: 64, 72, ..., 120 | 80 |
 
-The raw read is cut into `in_bytes` blocks; each block is hashed on its own
-and only the first `keep_bytes` of its digest are served. At least half of
-every digest is always discarded and every block holds at least twice the
-bytes it yields; those two rules are fixed. The server echoes what it applied
-in the `qr-conditioning-applied` initial-metadata key and records the
-parameters and the raw block's sha256 in provenance. PurityService draws
-refuse conditioning. `scripts/conditioning_check.py dump.bin` shows what a
-raw dump looks like to a byte-mean z-score sampler under each mode.
+As in the ANU QRNG extractor, without its chaining, key renewal or secret:
+the raw read is cut into 16-byte blocks, each block is encrypted on its own
+with AES-128 under one fixed key, and only the first `(128 - discard)` bits
+of each result are served (48 bits, 6 bytes, at the default: a 4,800-byte
+request reads 12,800 raw bytes). At least half of every block is always
+discarded; that rule is fixed. The key is a published setting, so anyone
+holding the raw block can compute the served bytes again. The server echoes
+what it applied (`aes128;<key>;<bits>`) in the `qr-conditioning-applied`
+initial-metadata key and records the key, the bits discarded and the sha256
+of the raw block and of the served bytes in provenance. PurityService draws
+refuse conditioning. The discard was sized for device mode 1
+(`post_processing: raw`); `raw_samples` is accepted, not refused.
+
+`scripts/conditioning_check.py replay provenance.jsonl` replays a conditioned
+read from its record (a control from the record alone, a card with
+`--dump`); `scripts/conditioning_check.py stats dump.bin` shows what a raw
+dump looks like to a byte-mean z-score sampler, raw and through AES.
+
+### The raw instrument: references, characterisation, throughput
+
+A raw request may name a **reference** of the card's own instead of the
+ideal byte: `frozen` (the card's characterised version 2 fingerprint) or
+`sliding` (a causal window over the card's own recent reads). The server
+computes both for every raw read of a tracked card (`reference:` in config)
+and records them. Everything about the instrument (the statistic, the three
+references and what each can and cannot see, the window and how `W` is
+chosen, characterising a card and when to do it again, what is recorded) is
+in [`docs/INSTRUMENT.md`](docs/INSTRUMENT.md). The tools, all run on the box:
+
+| Script | Does |
+|---|---|
+| `scripts/record_dump.py` | raw dumps of one card through the running daemon, with a JSONL manifest (UTC time, offset, length, SHA-256 per segment) |
+| `scripts/characterise.py` | from a manifest: the version 2 fingerprint and `report.md` / `report.json` (histogram, correlations, min-entropy, the draw statistic at 4,800 and 12,800 bytes, uniformity of `u` under AES / frozen / sliding, Allan deviation, the recommended window, when a frozen baseline is stale, identity) |
+| `scripts/fit_fingerprint.py` | thin entry point: `--manifest` runs `characterise.py`; plain dumps still give a version 1 fingerprint |
+| `scripts/instrument_check.py` | the instrument's positive control: a known bend, predicted against observed shift under frozen and sliding |
+| `scripts/throughput_check.py` | do the cards limit the engine? cards against the uniform PRNG control at rising concurrency, and the largest draw size that passes; writes `throughput_<UTC>.json` |
 
 Serving rules: `device_id` in responses carries the **profile id**; byte
 caps/rate limits count **served** bytes (raw input consumption is a
@@ -335,7 +364,7 @@ limits:
   max_bytes_per_day: 104857600
   rate_limit_per_minute: 200
 post_processing:
-  mode: raw                    # raw | sha256 | raw_samples
+  mode: raw                    # raw | raw_samples
 freshness:
   flush_device_buffer: true    # flush serial RX buffer before EVERY read
   emit_generation_timestamp: true
@@ -384,14 +413,17 @@ Qbert0G/
 │   ├── controls.py      # seeded PRNG control sources (NOT quantum)
 │   ├── profiles.py      # deterministic transforms (identity/xnor/parity)
 │   ├── sources.py       # SourceRouter: one id namespace + provenance JSONL
-│   ├── fingerprint.py   # frozen per-source statistical baselines (QPI)
+│   ├── fingerprint.py   # frozen per-source statistical baselines (QPI, version 1 and 2)
+│   ├── baseline.py      # frozen and sliding references of a raw draw (the window)
 │   ├── integrators.py   # integration statistics: raw block -> (z, u, aux)
 │   ├── purity.py        # purity taxonomy + canonical labels
 │   ├── coherence.py     # block correlation + background CoherenceMonitor
 │   ├── gate.py          # shared request pipeline (auth, limits, measure)
 │   ├── server.py        # all three gRPC servicers + QbertServer lifecycle
 │   └── proto/           # qrng + entropy_service + purity_service protos & stubs
-├── scripts/             # fit_markov.py, fit_fingerprint.py (offline fitting)
+├── scripts/             # record_dump, characterise, instrument_check, throughput_check,
+│                        # fit_fingerprint, fit_markov, record_pool, conditioning_check
+├── docs/INSTRUMENT.md   # the raw instrument: statistic, references, window, characterisation
 ├── tests/               # config, devices, server, QPI, qr-sampler seam
 ├── examples/client.py   # byte protocols, runnable
 └── config.yaml.example  # annotated canonical config

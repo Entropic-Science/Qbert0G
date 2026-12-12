@@ -2,7 +2,7 @@
 
 import pytest
 
-from qbert0g.config import Config, ConfigError
+from qbert0g.config import POST_PROCESSING_RETIRED_MESSAGE, Config, ConfigError
 
 
 def _minimal(**overrides) -> dict:
@@ -25,8 +25,6 @@ class TestDefaults:
     def test_qcc_mode_mapping(self):
         config = Config.from_dict(_minimal(post_processing={"mode": "raw"}))
         assert config.qcc_mode_for(config.devices[0]) == 1
-        config = Config.from_dict(_minimal(post_processing={"mode": "sha256"}))
-        assert config.qcc_mode_for(config.devices[0]) == 0
         config = Config.from_dict(_minimal(post_processing={"mode": "raw_samples"}))
         assert config.qcc_mode_for(config.devices[0]) == 2
 
@@ -34,10 +32,24 @@ class TestDefaults:
         config = Config.from_dict(
             {
                 "post_processing": {"mode": "raw"},
-                "devices": [{"id": "d0", "type": "mock", "post_processing": "sha256"}],
+                "devices": [{"id": "d0", "type": "mock", "post_processing": "raw_samples"}],
             }
         )
-        assert config.qcc_mode_for(config.devices[0]) == 0
+        assert config.qcc_mode_for(config.devices[0]) == 2
+
+    def test_retired_sha256_device_mode_refused_globally(self):
+        with pytest.raises(ConfigError) as exc_info:
+            Config.from_dict(_minimal(post_processing={"mode": "sha256"}))
+        assert str(exc_info.value) == POST_PROCESSING_RETIRED_MESSAGE
+
+    def test_retired_sha256_device_mode_refused_on_a_device(self):
+        with pytest.raises(ConfigError, match=r"devices\[d0\]: post_processing: sha256 was"):
+            Config.from_dict(
+                {
+                    "post_processing": {"mode": "raw"},
+                    "devices": [{"id": "d0", "type": "mock", "post_processing": "sha256"}],
+                }
+            )
 
 
 class TestRejections:
@@ -464,45 +476,43 @@ class TestSharedQrServerConfig:
         assert config.limits.max_bytes_per_request == 2_097_152
         assert config.integration.block_bytes == 102_400
 
-    def test_both_cards_configured_but_only_dragonfly0_is_drawable(self):
+    def test_both_cards_serve_draws_as_one_pool(self):
+        """R23/R27: both cards are drawable, one card per reply."""
         config = Config.from_dict(self._raw())
         device_ids = {d.id for d in config.devices}
         assert {"dragonfly-0", "dragonfly-1"} <= device_ids
-        # dragonfly-0 is the ONLY drawable source; dragonfly-1 is not
-        # served via PurityService, nor via any profile/control.
-        assert config.integration.sources == ["dragonfly-0"]
-        assert "dragonfly-1" not in config.integration.sources
-        assert config.profiles == []  # no profile can front dragonfly-1 as a draw
+        assert config.integration.sources == ["dragonfly-0", "dragonfly-1"]
+        assert all(d.fingerprint for d in config.devices)  # both have their own
+        (pool,) = config.pools
+        assert (pool.id, pool.devices) == ("dragonfly", ["dragonfly-0", "dragonfly-1"])
+        assert (pool.active_window_s, pool.affinity_ttl_s) == (5.0, 21600.0)
+        assert config.profiles == []
         # The only controls are the seeded PRNG study sources — none fronts
-        # a live card (prng_resample replays a frozen dragonfly-0 pool), so
-        # dragonfly-1 stays undrawable.
+        # a live card (prng_resample replays a frozen dragonfly-0 pool).
         assert [(c.id, c.type) for c in config.controls] == [
             ("prng_uniform", "prng_uniform"),
             ("prng_markov", "prng_markov"),
             ("prng_resample", "prng_resample"),
         ]
 
-    def test_conditioning_is_request_selected_with_truncating_defaults(self):
-        """Raw stays the device mode; hashing is a per-request choice."""
+    def test_conditioning_is_request_selected_with_aes_defaults(self):
+        """Raw stays the device mode; AES-128 is a per-request choice."""
         config = Config.from_dict(self._raw())
         assert config.post_processing_mode == "raw"
         cond = config.conditioning
         assert cond.allow_request is True
-        assert (cond.default_hash, cond.default_in_bytes, cond.default_keep_bytes) == (
-            "sha256",
-            128,
-            16,
-        )
-        # A 10,000-byte hashed request must fit the per-request raw cap.
-        assert 10_000 // cond.default_keep_bytes * cond.default_in_bytes <= (
-            config.limits.max_bytes_per_request
-        )
+        assert cond.modes == ("aes128",)
+        assert (cond.default_key, cond.default_discard_bits) == ("0" * 32, 80)
+        assert cond.keys == "any"
+        # A 10,000-byte conditioned request must fit the per-request raw cap
+        # (6 bytes kept per 16-byte block at the default).
+        assert config.limits.max_bytes_per_request >= -(-10_000 // 6) * 16
 
     def test_prng_study_controls_are_seeded_and_markov_has_model(self):
         """The qr-llm-research PRNG-vs-QRNG lanes (spec §3.3, FR-9).
 
         Both controls carry an explicit 128-bit seed (offline regenerable
-        from (id, seed, stream_offset_bytes)); only prng_markov carries an
+        from the keying facts of the record); only prng_markov carries an
         npz model path (fit via scripts/fit_markov.py — an operator
         prerequisite at daemon start, not at config parse).
         """
@@ -519,12 +529,10 @@ class TestSharedQrServerConfig:
         assert by_id["prng_resample"].pool.endswith(".bin")
         assert by_id["prng_resample"].model == ""
 
-    def test_dragonfly1_appears_only_as_coherence_reference(self):
+    def test_coherence_monitor_reads_both_cards(self):
         config = Config.from_dict(self._raw())
         assert config.coherence.enabled is True
         assert set(config.coherence.pair) == {"dragonfly-0", "dragonfly-1"}
-        # The one and only place dragonfly-1 is referenced is the pair.
-        assert "dragonfly-1" not in config.integration.sources
 
     def test_pooling_and_pregeneration_are_refused(self):
         # The shared config ships them false; flipping either is a load error.
@@ -534,3 +542,65 @@ class TestSharedQrServerConfig:
             raw.setdefault("freshness", {})[guard] = True
             with pytest.raises(ConfigError, match="pooling"):
                 Config.from_dict(raw)
+
+
+class TestReference:
+    """The ``reference:`` section (spec 5.4)."""
+
+    @staticmethod
+    def _cfg(**reference):
+        return Config.from_dict(
+            _minimal(
+                devices=[
+                    {"id": "mock-0", "type": "mock", "fingerprint": "fp0.json"},
+                    {"id": "mock-1", "type": "mock"},
+                ],
+                controls=[
+                    {
+                        "id": "prng-a",
+                        "type": "prng_uniform",
+                        "seed": "0x" + "1" * 32,
+                        "fingerprint": "fpa.json",
+                    }
+                ],
+                reference=reference,
+            )
+        )
+
+    def test_defaults(self):
+        config = Config.from_dict(_minimal())
+        assert config.reference.window_draws == 4096
+        assert config.reference.window_max_age_s == 3600.0
+        assert config.reference.sources == []
+
+    def test_device_and_control_sources(self):
+        config = self._cfg(window_draws=128, window_max_age_s=60, sources=["mock-0", "prng-a"])
+        assert config.reference.window_draws == 128
+        assert config.reference.window_max_age_s == 60.0
+        assert config.reference.sources == ["mock-0", "prng-a"]
+
+    def test_source_without_fingerprint_refused(self):
+        with pytest.raises(ConfigError, match="mock-1.*no `fingerprint:`"):
+            self._cfg(sources=["mock-1"])
+
+    def test_unknown_source_refused(self):
+        with pytest.raises(ConfigError, match="not a configured device or control"):
+            self._cfg(sources=["nope"])
+
+    def test_duplicate_source_refused(self):
+        with pytest.raises(ConfigError, match="duplicate"):
+            self._cfg(sources=["mock-0", "mock-0"])
+
+    @pytest.mark.parametrize("value", [0, -1, 1.5, True, "4096"])
+    def test_bad_window_draws_refused(self, value):
+        with pytest.raises(ConfigError, match="window_draws"):
+            self._cfg(window_draws=value)
+
+    @pytest.mark.parametrize("value", [0, -5, True, "1h"])
+    def test_bad_max_age_refused(self, value):
+        with pytest.raises(ConfigError, match="window_max_age_s"):
+            self._cfg(window_max_age_s=value)
+
+    def test_per_request_window_is_not_a_setting(self):
+        with pytest.raises(ConfigError, match="unknown"):
+            self._cfg(allow_request_window=True)

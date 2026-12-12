@@ -5,9 +5,15 @@ The router is the single read seam behind :class:`~qbert0g.gate.RequestGate`:
 - **Plain device ids** delegate to :meth:`DeviceManager.read_bytes`
   unchanged — failover, locking and freshness behave exactly as before
   the router existed.
-- **Control ids** serve seeded PRNG bytes (:mod:`.controls`), serialized
-  per control so ``stream_offset_bytes`` always describes a contiguous
-  block (the offline-regeneration contract).
+- **Control ids** serve keyed PRNG bytes (:mod:`.controls`). A control
+  holds no state between draws: the key and the position come from the
+  request's :class:`DrawContext` (seed, reply id, token index), or from a
+  nonce drawn for the request when it carries neither, so the bytes of a
+  draw never depend on concurrency, arrival order or a restart.
+- **Pool ids** (spec 6.2) serve one card per reply: :class:`~qbert0g.affinity.
+  ReplyAffinity` picks or recalls the reply's card, and the router reads
+  that card alone, waiting on its lock in the request's rank. A pool never
+  fails over: a failed card is ``UNAVAILABLE`` for the rest of its reply.
 - **Profile ids** read their inputs and apply the transform
   (:mod:`.profiles`). Profiles NEVER fail over: an unavailable input
   fails the request (``SourceUnavailableError`` → gRPC ``UNAVAILABLE``)
@@ -34,18 +40,61 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from .affinity import NoCardError, PinError, ReplyAffinity
+from .baseline import BaselineTracker, Observation
 from .config import Config
-from .controls import Control, PrngMarkovControl, PrngResampleControl, make_control
-from .devices import DeviceManager, DeviceState, DeviceStatus
+from .controls import GENERATOR, NONCE_BYTES, Control, keying_for, make_control
+from .devices import (
+    RANK_INTERACTIVE,
+    DeviceManager,
+    DeviceState,
+    DeviceStatus,
+    DeviceUnavailableError,
+    rank_for,
+)
 from .profiles import Profile
 
 logger = logging.getLogger(__name__)
+
+
+#: Request classes (spec 2.1). An empty class on the wire means interactive.
+REQUEST_CLASSES = ("interactive", "research")
+
+
+@dataclass(frozen=True)
+class DrawContext:
+    """The per-token facts of one request (spec 2.3), as the router sees them.
+
+    Callers that send no context (the public ``qrng`` service, ``profiles
+    pull``, an older client) get the defaults, which select the nonce
+    keying row for a control. ``reference`` is acted on by the gate (the
+    raw instrument); ``device`` is the card pin of a pooled read.
+    """
+
+    reply_id: str = ""
+    token_index: int = 0
+    seed: int | None = None  # set only when the request had ``has_seed``
+    request_class: str = "interactive"
+    reference: str = ""
+    device: str = ""
+
+    def record(self) -> dict:
+        """The context fields every provenance record carries."""
+        return {
+            "reply_id": self.reply_id or None,
+            "token_index": self.token_index,
+            "request_class": self.request_class,
+        }
+
+
+NO_CONTEXT = DrawContext()
 
 
 class SourceUnavailableError(RuntimeError):
@@ -66,6 +115,17 @@ class SourceRead:
     transform: str | None  # profile transform name; None for plain devices/controls
     inputs: list[dict]  # per-input provenance facts (JSON-ready)
     max_pair_skew_ns: int | None  # paired device reads only
+    #: "seed" | "reply" | "nonce" when a control served the read; "" for
+    #: a card or a profile (a seed sent to either is ignored).
+    keying: str = ""
+    #: The serving source's observation when it is tracked (spec 5.4);
+    #: None for an untracked source and for a profile, whose tracked
+    #: inputs carry theirs in their input facts.
+    observation: Observation | None = None
+    #: The pool id and how its card was chosen ("new" | "bound" |
+    #: "pinned") on a pooled read; None otherwise.
+    pool: str | None = None
+    affinity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -147,22 +207,74 @@ class SourceRouter:
     model), consistent with the never-start-on-silent-defaults stance.
     """
 
-    def __init__(self, config: Config, devices: DeviceManager) -> None:
+    def __init__(
+        self,
+        config: Config,
+        devices: DeviceManager,
+        *,
+        baseline: BaselineTracker | None = None,
+    ) -> None:
         self._config = config
         self._devices = devices
+        # The raw instrument: every raw read of a tracked source is
+        # observed, devices through the manager's callback (under the
+        # device lock), controls here, right after generation.
+        self.baseline = baseline
+        if baseline is not None:
+            devices.set_observer(self._observe)
         self._controls: dict[str, Control] = {
             ctl.id: make_control(ctl) for ctl in config.controls
         }
-        # Per-control serialization: stream_offset_bytes must describe a
-        # contiguous block even under concurrent requests.
-        self._control_locks = {cid: asyncio.Lock() for cid in self._controls}
         self._profiles = {prof.id: Profile(prof) for prof in config.profiles}
+        self._pools: dict[str, ReplyAffinity] = {
+            pool.id: ReplyAffinity(pool) for pool in config.pools
+        }
         self._chunk_bytes = config.profiles_defaults.chunk_bytes
         self._max_skew_ns = config.profiles_defaults.max_skew_ns
         prov = config.provenance
         self.provenance = ProvenanceLog(prov.path, prov.strict, prov.max_bytes, prov.keep_files)
 
     # ── resolution ─────────────────────────────────────────────────────
+
+    def tracks(self, source_id: str) -> bool:
+        """Does *source_id* have a baseline window (a frozen/sliding reference)?
+
+        A pool does when every card of it does: whichever card serves, the
+        reference is that card's own (R27).
+        """
+        if self.baseline is None:
+            return False
+        if source_id in self._pools:
+            return all(self.baseline.tracks(d) for d in self._pools[source_id].pool.devices)
+        return self.baseline.tracks(source_id)
+
+    def is_pool(self, source_id: str) -> bool:
+        return source_id in self._pools
+
+    def affinity(self, pool_id: str) -> ReplyAffinity:
+        """The reply bindings of *pool_id* (KeyError for an unknown pool)."""
+        return self._pools[pool_id]
+
+    def release_reply(self, source_id: str, reply_id: str) -> bool:
+        """``end_of_reply``: end the reply's card binding in pool *source_id*.
+
+        True when a binding ended; False for a non-pool source, an empty
+        reply id or a reply that held no binding.
+        """
+        if not reply_id or source_id not in self._pools:
+            return False
+        return self._pools[source_id].release(reply_id)
+
+    def tracked_sources(self) -> frozenset[str]:
+        """Every source id with a baseline window."""
+        return self.baseline.sources if self.baseline is not None else frozenset()
+
+    def _observe(self, source_id: str, data: bytes) -> Observation | None:
+        """Observe one raw read of *source_id*; None when it is not tracked."""
+        if not self.tracks(source_id):
+            return None
+        assert self.baseline is not None
+        return self.baseline.observe(source_id, data, time.monotonic())
 
     def default_device_id(self) -> str | None:
         """First initialized device — the ``*`` key binding target."""
@@ -175,24 +287,42 @@ class SourceRouter:
         timeout: float | None = None,
         *,
         allowed_devices: set[str] | None = None,
+        draw: DrawContext | None = None,
     ) -> SourceRead:
-        """Read *num_bytes* from any source id.
+        """Read *num_bytes* (the RAW bytes the request needs) from any source id.
 
         ``allowed_devices`` (when given) restricts device-level failover to
         that set — the draw path passes ``integration.sources`` so a draw is
         never mis-routed to a non-drawable device. Ignored for profile /
         control ids (draws never route through those).
 
+        *draw* is the request's context. It keys a control (seed, reply
+        id, token index); a card ignores it. A control input of a profile
+        is keyed by the reply id (or a nonce) and never by the seed: two
+        inputs keyed by one seed would be the same block.
+
         Deferred (spec §12): blinded arm aliases (opaque ids mapping to
         profiles, sealed mapping) would resolve here, before the lookup.
         """
+        draw = draw or NO_CONTEXT
+        # One nonce per request, used only where the nonce row applies.
+        nonce = secrets.token_bytes(NONCE_BYTES)
+        if draw.device and source_id not in self._pools and draw.device != source_id:
+            # A pin names a card of the key's pool; a key bound to anything
+            # else may only "pin" the one source it is bound to.
+            raise PinError(
+                f"device {draw.device!r} is not a card of this key's source {source_id!r} "
+                "(a pin needs a key bound to a pool)"
+            )
         if source_id in self._profiles:
-            coro = self._read_profile(self._profiles[source_id], num_bytes)
+            coro = self._read_profile(self._profiles[source_id], num_bytes, draw, nonce)
             if timeout is None:
                 return await coro
             return await asyncio.wait_for(coro, timeout)
         if source_id in self._controls:
-            return await self._read_control(source_id, num_bytes)
+            return await self._read_control(source_id, num_bytes, draw, nonce)
+        if source_id in self._pools:
+            return await self._read_pool(source_id, num_bytes, timeout, allowed_devices, draw)
         return await self._read_device(source_id, num_bytes, timeout, allowed_devices)
 
     async def watch_read(self, ids: Sequence[str], num_bytes: int) -> WatchSample:
@@ -239,7 +369,10 @@ class SourceRouter:
                 f"coherence pair read takes exactly two device ids, got {len(input_ids)}"
             )
         owner = f"coherence({input_ids[0]},{input_ids[1]})"
-        raw, facts, epoch_ns, skew = await self._paired_device_read(owner, input_ids, num_bytes)
+        # Rank 0 on each card, in the sorted lock order: draws cannot starve it.
+        raw, facts, epoch_ns, skew = await self._paired_device_read(
+            owner, input_ids, num_bytes, rank=RANK_INTERACTIVE
+        )
         read = SourceRead(
             data=b"",
             source_id=owner,
@@ -261,7 +394,7 @@ class SourceRouter:
     ) -> SourceRead:
         if timeout is None:
             timeout = self._config.server.request_timeout
-        data, serving_id = await self._devices.read_bytes(
+        data, serving_id, observation = await self._devices.read_bytes_observed(
             device_id, num_bytes, timeout=timeout, allowed_devices=allowed_devices
         )
         timestamp_ns = time.time_ns()
@@ -276,6 +409,72 @@ class SourceRouter:
             transform=None,
             inputs=[fact],
             max_pair_skew_ns=None,
+            observation=observation,
+        )
+
+    # ── pools (one card per reply, spec 6.2) ────────────────────────────
+
+    async def _read_pool(
+        self,
+        pool_id: str,
+        num_bytes: int,
+        timeout: float | None,
+        allowed_devices: set[str] | None,
+        draw: DrawContext,
+    ) -> SourceRead:
+        """Read the reply's card: chosen or recalled, never failed over.
+
+        A new reply is given only a card that is online (and in
+        *allowed_devices* when given). A bound or pinned reply gets its
+        card whatever its state; if that card has failed, or is not in
+        *allowed_devices*, the read is unavailable and the reply stays
+        where it is (R26).
+        """
+        if timeout is None:
+            timeout = self._config.server.request_timeout
+        affinity = self._pools[pool_id]
+
+        def eligible(device_id: str) -> bool:
+            state = self._devices.devices.get(device_id)
+            return (
+                state is not None
+                and state.status in (DeviceStatus.ONLINE, DeviceStatus.BUSY)
+                and (allowed_devices is None or device_id in allowed_devices)
+            )
+
+        try:
+            device_id, how = affinity.choose(draw.reply_id, draw.device, eligible=eligible)
+        except NoCardError as exc:
+            raise SourceUnavailableError(str(exc)) from exc
+        if allowed_devices is not None and device_id not in allowed_devices:
+            raise SourceUnavailableError(
+                f"pool {pool_id!r}: card {device_id!r} may not serve this request "
+                "(not in the drawable or tracked set) and a pool never fails over"
+            )
+        try:
+            data, observation = await self._devices.read_waiting(
+                device_id, num_bytes, rank=rank_for(draw.request_class), timeout=timeout
+            )
+        except TimeoutError:
+            raise  # an OSError, but a wait, not a failure: DEADLINE_EXCEEDED
+        except (DeviceUnavailableError, OSError, RuntimeError) as exc:
+            raise SourceUnavailableError(
+                f"pool {pool_id!r}: card {device_id!r} failed ({exc}); a pool never fails over"
+            ) from exc
+        timestamp_ns = time.time_ns()
+        state = self._devices.devices[device_id]
+        fact = {"id": device_id, "kind": self._device_kind(device_id), "raw_bytes": num_bytes}
+        _attach_chardev_health(fact, state)
+        return SourceRead(
+            data=data,
+            source_id=device_id,
+            timestamp_ns=timestamp_ns,
+            transform=None,
+            inputs=[fact],
+            max_pair_skew_ns=None,
+            observation=observation,
+            pool=pool_id,
+            affinity=how,
         )
 
     def _device_kind(self, device_id: str) -> str:
@@ -286,8 +485,12 @@ class SourceRouter:
 
     # ── controls ────────────────────────────────────────────────────────
 
-    async def _read_control(self, control_id: str, num_bytes: int) -> SourceRead:
-        data, fact = await self._control_bytes(control_id, num_bytes)
+    async def _read_control(
+        self, control_id: str, num_bytes: int, draw: DrawContext, nonce: bytes
+    ) -> SourceRead:
+        data, fact = await self._control_bytes(control_id, num_bytes, draw, nonce, seed=draw.seed)
+        # A control's window is over its own draws, in the order they arrive.
+        observation = self._observe(control_id, data)
         return SourceRead(
             data=data,
             source_id=control_id,
@@ -295,43 +498,59 @@ class SourceRouter:
             transform=None,
             inputs=[fact],
             max_pair_skew_ns=None,
+            keying=fact["keying"],
+            observation=observation,
         )
 
-    async def _control_bytes(self, control_id: str, num_bytes: int) -> tuple[bytes, dict]:
-        """Generate control bytes + the provenance fact that regenerates them."""
+    async def _control_bytes(
+        self,
+        control_id: str,
+        num_bytes: int,
+        draw: DrawContext,
+        nonce: bytes,
+        *,
+        seed: int | None = None,
+    ) -> tuple[bytes, dict]:
+        """Generate one keyed control block + the provenance fact that regenerates it.
+
+        Pure: no lock, no state; the fact holds every value the bytes
+        depend on (spec 8.4).
+        """
         control = self._controls[control_id]
-        async with self._control_locks[control_id]:
-            offset_before = control.stream_offset_bytes
-            draw_before = getattr(control, "draw_index", None)
-            # Markov generation is one python-loop step per byte — keep
-            # the event loop responsive for large requests.
-            try:
-                data = await asyncio.to_thread(control.read, num_bytes)
-            except (ValueError, OSError) as exc:
-                raise SourceUnavailableError(f"control {control_id!r}: {exc}") from exc
-            window_offset = getattr(control, "last_window_offset", None)
+        keyed = keying_for(
+            control.control_seed,
+            seed=seed,
+            reply_id=draw.reply_id,
+            token_index=draw.token_index,
+            nonce=nonce,
+        )
+        # Markov generation is one python-loop step per byte — keep the
+        # event loop responsive for large requests.
+        try:
+            data, extra = await asyncio.to_thread(
+                control.draw, keyed.key, keyed.position, num_bytes
+            )
+        except (ValueError, OSError) as exc:
+            raise SourceUnavailableError(f"control {control_id!r}: {exc}") from exc
         fact = {
             "id": control_id,
-            "kind": "prng",
+            "kind": "prng",  # never "quantum"
             "raw_bytes": num_bytes,
-            "seed": control.config.seed,
-            "stream_offset_bytes": offset_before,
+            "keying": keyed.keying,
+            **keyed.facts,
+            "reply_id": draw.reply_id,
+            "token_index": draw.token_index,
+            "position": keyed.position,
+            "generator": GENERATOR,
+            **extra,
         }
-        if isinstance(control, PrngMarkovControl):
-            fact["model_sha256"] = control.model_sha256
-        if isinstance(control, PrngResampleControl):
-            # Regeneration facts: the window is pool[window_offset :
-            # window_offset + raw_bytes], re-derivable from
-            # (seed, draw_index, pool size) — see controls.py.
-            fact["pool_sha256"] = control.pool_sha256
-            fact["pool_bytes"] = control.pool_bytes
-            fact["draw_index"] = draw_before
-            fact["window_offset"] = window_offset
         return data, fact
 
     # ── profiles ────────────────────────────────────────────────────────
 
-    async def _read_profile(self, profile: Profile, num_bytes: int) -> SourceRead:
+    async def _read_profile(
+        self, profile: Profile, num_bytes: int, draw: DrawContext, nonce: bytes
+    ) -> SourceRead:
         need = profile.raw_bytes_needed(num_bytes)
         device_inputs = [i for i in profile.inputs if i not in self._controls]
 
@@ -344,12 +563,13 @@ class SourceRouter:
                     "(profiles never fail over — arm composition is fixed)"
                 )
 
+        rank = rank_for(draw.request_class)
         if len(device_inputs) == 2:
             raw, facts, timestamp_ns, max_skew = await self._paired_device_read(
-                profile.id, profile.inputs, need
+                profile.id, profile.inputs, need, rank=rank
             )
         else:
-            raw, facts, timestamp_ns = await self._sequential_read(profile, need)
+            raw, facts, timestamp_ns = await self._sequential_read(profile, need, draw, nonce)
             max_skew = None
 
         data = profile.apply(raw, num_bytes)
@@ -365,7 +585,7 @@ class SourceRouter:
         )
 
     async def _sequential_read(
-        self, profile: Profile, need: int
+        self, profile: Profile, need: int, draw: DrawContext, nonce: bytes
     ) -> tuple[list[bytes], list[dict], int]:
         """Inputs with at most one device: quantum first, then controls.
 
@@ -379,11 +599,14 @@ class SourceRouter:
         for input_id in profile.inputs:
             if input_id not in self._controls:  # the (single) device input, read first
                 raw[input_id], facts[input_id], timestamp_ns = await self._device_input_read(
-                    input_id, need
+                    input_id, need, rank=rank_for(draw.request_class)
                 )
         for input_id in profile.inputs:
             if input_id in self._controls:
-                raw[input_id], facts[input_id] = await self._control_bytes(input_id, need)
+                raw[input_id], facts[input_id] = await self._control_bytes(
+                    input_id, need, draw, nonce
+                )
+                _attach_baseline(facts[input_id], self._observe(input_id, raw[input_id]))
         if timestamp_ns == 0:
             timestamp_ns = time.time_ns()  # pure-PRNG: generation completion time
         return (
@@ -392,15 +615,19 @@ class SourceRouter:
             timestamp_ns,
         )
 
-    async def _device_input_read(self, device_id: str, need: int) -> tuple[bytes, dict, int]:
+    async def _device_input_read(
+        self, device_id: str, need: int, *, rank: int = 0
+    ) -> tuple[bytes, dict, int]:
         """One full profile-input read from a single device (no failover)."""
         try:
-            async with self._devices.acquire_for_profile(device_id) as state:
+            async with self._devices.acquire_for_profile(device_id, rank) as state:
                 mono_ns = time.monotonic_ns()
                 data = await self._devices.read_chunk_locked(device_id, need)
                 mono_end = time.monotonic_ns()
                 epoch_ns = time.time_ns()
+                observation = self._devices.observe(device_id, data)  # lock still held
                 fact = self._device_fact(device_id, state, need, mono_ns, mono_end)
+                _attach_baseline(fact, observation)
         except SourceUnavailableError:
             raise
         except Exception as exc:
@@ -410,12 +637,14 @@ class SourceRouter:
         return data, fact, epoch_ns
 
     async def _paired_device_read(
-        self, owner_id: str, input_ids: Sequence[str], need: int
+        self, owner_id: str, input_ids: Sequence[str], need: int, *, rank: int = 0
     ) -> tuple[list[bytes], list[dict], int, int]:
         """Paired quantum-quantum read: locked, flushed once, chunk-alternated.
 
-        *owner_id* names the caller (profile id, or the watch viewer) in
-        errors and the skew WARNING; the choreography is identical.
+        *owner_id* names the caller (profile id, the watch viewer, the
+        coherence monitor) in errors and the skew WARNING; the choreography
+        is identical. Each lock is queued in *rank*: the coherence monitor
+        uses rank 0, so research draws cannot starve it.
         """
         a_id, b_id = input_ids
         first_id, second_id = sorted((a_id, b_id))  # lexicographic lock order (deadlock rule)
@@ -424,8 +653,8 @@ class SourceRouter:
         stamps: dict[str, list[int]] = {a_id: [], b_id: []}
         try:
             async with (
-                dm.acquire_for_profile(first_id) as first_state,
-                dm.acquire_for_profile(second_id) as second_state,
+                dm.acquire_for_profile(first_id, rank) as first_state,
+                dm.acquire_for_profile(second_id, rank) as second_state,
             ):
                 remaining = need
                 while remaining:
@@ -442,6 +671,11 @@ class SourceRouter:
                     self._device_fact(i, states[i], need, stamps[i][0], stamps[i][-1])
                     for i in (a_id, b_id)
                 ]
+                # Each side is one raw read of its card, observed while
+                # both locks are still held.
+                for input_id, fact in zip((a_id, b_id), facts, strict=True):
+                    observation = dm.observe(input_id, b"".join(chunks[input_id]))
+                    _attach_baseline(fact, observation)
         except SourceUnavailableError:
             raise
         except Exception as exc:
@@ -482,6 +716,7 @@ class SourceRouter:
         sequence_id: int | None = None,
         api_key_id: str | None = None,
         extras: dict | None = None,
+        draw: DrawContext | None = None,
     ) -> dict:
         """Compose and append the per-request provenance record.
 
@@ -501,7 +736,17 @@ class SourceRouter:
             "inputs": read.inputs,
             "max_pair_skew_ns": read.max_pair_skew_ns,
             "api_key_id": api_key_id,
+            **(draw or NO_CONTEXT).record(),
         }
+        if read.pool is not None:
+            # Which pool, and how its card was chosen (spec 6.3); the card
+            # itself is ``source_id`` and ``inputs[0].id``.
+            record["pool"] = read.pool
+            record["affinity"] = read.affinity
+        if read.observation is not None:
+            # Every read of a tracked source carries its statistic and
+            # both references, whatever was asked (spec 5.5).
+            record["baseline"] = read.observation.record()
         if extras:
             record.update(extras)
         self.provenance.write(record)
@@ -532,6 +777,27 @@ class SourceRouter:
                     "availability": "ready",
                 }
             )
+        for affinity in self._pools.values():
+            cards = affinity.pool.devices
+            online = [
+                d
+                for d in cards
+                if d in self._devices.devices
+                and self._devices.devices[d].status in (DeviceStatus.ONLINE, DeviceStatus.BUSY)
+            ]
+            rows.append(
+                {
+                    "id": affinity.pool_id,
+                    "kind": "pool",
+                    "transform": "",
+                    "inputs": ",".join(cards),
+                    "availability": (
+                        "ready"
+                        if len(online) == len(cards)
+                        else f"{len(online)}/{len(cards)} cards online"
+                    ),
+                }
+            )
         for profile in self._profiles.values():
             unavailable = [
                 i
@@ -555,6 +821,12 @@ class SourceRouter:
                 }
             )
         return rows
+
+
+def _attach_baseline(fact: dict, observation: Observation | None) -> None:
+    """A tracked input's statistic and references → its provenance fact."""
+    if observation is not None:
+        fact["baseline"] = observation.record()
 
 
 def _attach_chardev_health(fact: dict, state: DeviceState) -> None:

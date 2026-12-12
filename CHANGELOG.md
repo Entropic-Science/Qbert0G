@@ -2,7 +2,101 @@
 
 ## Unreleased
 
+### Added
+
+- **Characterisation, the instrument check and the throughput check**
+  (spec 5.7 and 11). `scripts/record_dump.py` takes raw dumps of one card
+  through the running daemon with a JSONL manifest (UTC time, offset, length,
+  SHA-256 per segment). `scripts/characterise.py` turns a manifest into the
+  version 2 fingerprint and a dated, versioned report: byte histogram, share
+  of ones, byte mean and spread, bit and byte correlations, two min-entropy
+  estimates of a 16-byte block, the draw statistic at 4,800 and 12,800 bytes,
+  the uniformity of `u` under AES, raw frozen and raw sliding, the Allan
+  deviation of the draw mean, the recommended window `W` and age bound, when a
+  frozen baseline is stale, and the identity of the run. Its reference
+  arithmetic is `qbert0g.baseline`'s. `scripts/fit_fingerprint.py` stays as a
+  thin entry point (`--manifest` runs the characterisation; plain dumps still
+  give a version 1 file). `scripts/instrument_check.py` bends a recorded or
+  synthetic stream by a known amount and fails when the shift under frozen or
+  sliding is outside its tolerance. `scripts/throughput_check.py` compares
+  the engine's tokens per second with entropy from the cards and from the
+  uniform PRNG control at rising concurrency, names the highest concurrency
+  and the largest draw size that pass, and writes `throughput_<UTC>.json`
+  (standard library HTTP only).
+- **`docs/INSTRUMENT.md`**: the one description of the raw instrument.
+
 ### Changed
+
+- **Two cards, one card per reply.** New `pools:` section; a pool id joins
+  the one namespace of devices, controls and profiles, and API keys bind to
+  it (`qbert0g keys update --device dragonfly`). A reply (`reply_id`) is
+  served by one card of the pool from its first draw to its last; a new
+  reply gets the online card with the fewest active replies (drew within
+  `active_window_s`), a tie going to the earlier card, so one reply at a
+  time always gets the first card. `device` pins a card of the key's pool
+  (any other pin is `INVALID_ARGUMENT`); a request without a reply id gets
+  the first card; `end_of_reply` and `affinity_ttl_s` end a binding. A pool
+  never fails over: a card that fails mid-reply is `UNAVAILABLE` for that
+  reply, and new replies are not given a card in `ERROR`. Provenance of a
+  pooled read gains `pool` and `affinity` (`new` / `bound` / `pinned`). A key
+  bound to a single device behaves as before.
+- **The device lock is a two-rank first-come queue.** Interactive draws and
+  the coherence monitor queue in rank 0, research draws (`request_class:
+  research`) in rank 1. A pooled read and a profile input wait on the lock in
+  their rank; the 10 ms polling path stays for keys bound to one device.
+- The shared deployment config pools both cards (`dragonfly`) and lists both
+  in `integration.sources`.
+
+- **Conditioning is AES-128, as in the ANU QRNG; the hashes are retired.**
+  Mode `aes128` encrypts every 16-byte raw block on its own with AES-128
+  under one public key and serves the first `(128 - discard_bits) / 8` bytes
+  of each result. Defaults: key `00000000000000000000000000000000`, 80 bits
+  discarded (48 served). No chaining, no counter, no key renewal, no secret;
+  the discard is whole bytes between 64 and 120 (the half rule, fixed in
+  code). Request metadata: `qr-conditioning: aes128`, optional
+  `qr-conditioning-key` and `qr-conditioning-discard-bits`; the echo is
+  `aes128;<key>;<bits>`. New `conditioning:` keys `modes`, `default_key`,
+  `default_discard_bits`, `discard_bits`, `keys`; `allow_request` now
+  defaults to `true`. The provenance fact adds `key`, `discard_bits` and
+  `served_sha256`. New dependency: `cryptography>=42`.
+- **Retired and refused:** `hash_truncate` with SHA-256, SHA-512, SHA3-256
+  and BLAKE2b; the headers `qr-conditioning-hash`, `qr-conditioning-in-bytes`
+  and `qr-conditioning-keep-bytes` (refused with `INVALID_ARGUMENT` and the
+  retirement message, never served raw in their place); the config keys
+  `hashes`, `default_hash`, `default_in_bytes`, `default_keep_bytes` and
+  `max_in_bytes` (the server does not start); and the device mode
+  `post_processing: sha256`, globally or on a device (the server does not
+  start). The purity label loses its branch for that device mode.
+- **`entropy_service.proto` gains the draw context** (request fields 3-10,
+  response fields 5-17: reply id, token index, control seed, request class,
+  raw reference, card pin, end of reply; api level, keying, reference
+  statistics). proto3 additions. Every `EntropyResponse` reports
+  `api_level = 2`; the gate reads the reply id, token index, seed, request
+  class, reference and card pin and passes them to the source router. A
+  request with `end_of_reply` is answered without a read, a record or an
+  error. An unknown `request_class` is refused with `INVALID_ARGUMENT`.
+- **PRNG controls are keyed and hold no state between draws.** A draw is
+  `Philox(key=key, counter=[0, 0, 0, position])` (the generator of
+  qr-sampler's `entropy/seeded.py`): `prng_uniform` serves its bytes,
+  `prng_resample` the pool window at an offset drawn from it, `prng_markov`
+  a chain started afresh on every draw. The key is the request's seed
+  (`keying: seed`, position = token index), or
+  `sha256(control_seed ‖ 0x00 ‖ reply_id)[:16]` (`reply`), or the same with
+  a per-request 128-bit nonce at position 0 (`nonce`, for callers that send
+  no context). A seed sent to a card or a profile is ignored and no
+  `keying` is returned. Bytes no longer depend on concurrency, arrival order
+  or a restart; the per-control locks are gone. Provenance: control facts
+  carry `keying`, `seed` or `control_seed`, `nonce`, `reply_id`,
+  `token_index`, `position`, `generator` (and `window_offset` /
+  `model_sha256`); every record carries `reply_id`, `token_index` and
+  `request_class`. `stream_offset_bytes` and `draw_index` are gone, and
+  `conditioning_check.py replay` refuses a record from before this change.
+  `coherence null` keys each side by its control seed at position
+  `evaluation`.
+- **`scripts/conditioning_check.py`** has two commands: `replay` replays a
+  conditioned read from its provenance record (a control from the record, a
+  card from a dump) and compares with `served_sha256`; `stats` is the former
+  dump diagnostic, now raw against AES.
 
 - **The provenance log is bounded.** New `provenance.max_bytes` (default
   256 MiB) and `provenance.keep_files` (default 3): when the next record
@@ -13,6 +107,31 @@
   a write failure, so `strict` covers it.
 
 ### Added
+
+- **Raw references: frozen and sliding** (`baseline.py`). A raw
+  `EntropyRequest` may set `reference` to `frozen` (the serving source's
+  version 2 fingerprint) or `sliding` (the last `W` reads of that source,
+  none older than `window_max_age_s`, before this one). The response
+  carries `ref_applied`, `ref_mean`, `ref_se`, the draw's byte mean
+  `ref_stat`, both `z_frozen` and `z_sliding`, the fingerprint hash and the
+  window's size, fill and bytes; the statistic and both `z` travel on every
+  raw read of a tracked source, whatever was asked. Until the window holds
+  `W` reads, `sliding` is served as `frozen` (cold start). A reference on a
+  conditioned request is refused with `INVALID_ARGUMENT`; on a source
+  without a window with `FAILED_PRECONDITION`. `ideal` does nothing on the
+  server. Every raw read of a tracked source is observed right after the
+  read, under the device lock: byte-path draws of any mode (a conditioned
+  draw on its raw bytes), PurityService draws, profile inputs and the
+  coherence monitor's reads; nothing is read for the window. Provenance
+  gains `baseline` on every tracked read and `reference` when one was
+  asked. New config section `reference:` (`window_draws`,
+  `window_max_age_s`, `sources`); every id in `sources` needs a version 2
+  fingerprint or the server does not start.
+- **Fingerprint schema 2:** `byte_acf` (lags 1-16), `byte_neff_factor`
+  (cross-checked on load), `draw_sd` (measured scale of the draw mean per
+  size, with its block count), `block_min_entropy_bits`, `device_mode`. A
+  file without `schema` is version 1, loads as before and serves
+  PurityService draws only.
 
 - **Per-request conditioning: `hash_truncate`** — new `conditioning:` config
   section (`allow_request`, `hashes`, `default_hash`, `default_in_bytes`,

@@ -32,7 +32,8 @@ auth:
 # block against the key's limits, so draw-serving keys need
 # max_bytes_per_request >= integration.block_bytes (2097152 at the
 # default) — raise it here or per key; the 16384 default below refuses
-# default-size draws.
+# default-size draws. 16384 does hold the 12,800 raw bytes of a standard
+# conditioned draw (4,800 bytes served under aes128 at 80 bits discarded).
 limits:
   max_bytes_per_request: 16384
   max_bytes_per_day: 104857600   # 100 MB
@@ -40,10 +41,11 @@ limits:
 
 # ── Post-processing ──────────────────────────────────────────────────────────
 post_processing:
-  # raw | sha256 | raw_samples  (maps to qcc-cli -P 1 | 0 | 2).
-  # Entropy-research deployments (e.g. qthought) REQUIRE raw — SHA-256
-  # launders away exactly the signal they study. Devices may override
-  # individually via devices[].post_processing.
+  # raw | raw_samples  (maps to qcc-cli -P 1 | 2). Keep raw (Crypta Labs
+  # mode 1): the device's own whitening mode is not offered, and the AES
+  # discard of `conditioning:` was sized for mode 1 (raw_samples is accepted,
+  # not refused). Devices may override individually via
+  # devices[].post_processing.
   mode: raw
 
 # ── Freshness (the just-in-time measurement contract) ────────────────────────
@@ -110,13 +112,15 @@ devices:
 # ── PRNG control sources ─────────────────────────────────────────────────────
 # Seeded pseudorandom sources — loudly NOT quantum. They exist as matched
 # statistical controls for the quantum devices in experiment arms. `seed`
-# is REQUIRED (128-bit hex: 0x + 32 digits; no silent time-seeding) so any
-# served block is regenerable offline from (id, seed, stream_offset_bytes).
+# is REQUIRED (128-bit hex: 0x + 32 digits; no silent time-seeding). A draw
+# is keyed by the request's seed, or by this seed and the reply id (or a
+# per-request nonce), at the token's position, so any served block is
+# regenerable offline from its provenance record.
 # API keys bind to control ids exactly like device ids
 # (`qbert0g keys create --device prng-uniform-0`).
 controls:
   - id: "prng-uniform-0"
-    type: "prng_uniform"          # numpy PCG64 raw 64-bit output stream
+    type: "prng_uniform"          # Philox(key, counter=[0,0,0,position]).bytes(n)
     seed: "0x9e3779b97f4a7c15f39cc0605cedc834"
   # Order-1 byte Markov chain fitted to a specific quantum card's
   # statistical fingerprint. Fit the npz model from raw dumps with
@@ -136,18 +140,19 @@ controls:
   #   seed: "0x13198a2e03707344a4093822299f31d0"
 
 # ── Per-request conditioning ─────────────────────────────────────────────────
-# Off unless enabled. When on, a byte-path request may select
-# `qr-conditioning: hash_truncate` in its gRPC metadata (optional
-# qr-conditioning-hash / -in-bytes / -keep-bytes): the raw read is cut into
-# in_bytes blocks, each hashed on its own, and only the first keep_bytes of
-# each digest are served. Fixed rules: keep_bytes <= half the digest,
-# in_bytes >= 2 * keep_bytes. Requests without the header get raw.
+# A byte-path request may select `qr-conditioning: aes128` in its gRPC
+# metadata (optional qr-conditioning-key / qr-conditioning-discard-bits): the
+# raw read is cut into 16-byte blocks, each encrypted on its own with AES-128
+# under one public key, and only the first (128 - discard) bits of each result
+# are served. Fixed rule: the bits discarded are whole bytes between 64 and
+# 120. Requests without the header get raw. These are the defaults:
 # conditioning:
 #   allow_request: true
-#   default_hash: sha256
-#   default_in_bytes: 128
-#   default_keep_bytes: 16
-#   max_in_bytes: 4096
+#   modes: ["aes128"]
+#   default_key: "00000000000000000000000000000000"   # public, never a secret
+#   default_discard_bits: 80                          # 48 bits served per block
+#   discard_bits: [64, 72, 80, 88, 96, 104, 112, 120] # what a request may name
+#   keys: "any"                                       # or a list of permitted keys
 
 # ── Profiles ─────────────────────────────────────────────────────────────────
 # Named deterministic transforms over devices/controls (never over other
@@ -188,6 +193,34 @@ profiles:
 # bound is just looser than intended). Profiles NEVER fail over: if an
 # input is unavailable the request fails UNAVAILABLE — an experiment arm
 # must never silently change composition.
+# ── Pools of cards ───────────────────────────────────────────────────────────
+# Keys may bind to a pool id as to a device. Each reply (EntropyRequest
+# reply_id) is served by one card of the pool from its first draw to its
+# last; a new reply gets the online card with the fewest active replies, a tie
+# going to the earlier card. A pool never fails over. See spec 6.2 and
+# deployments/qr-server/qbert0g.config.yaml.example.
+# pools:
+#   - id: "dragonfly"
+#     devices: ["dragonfly-0", "dragonfly-1"]   # order is preference
+#     active_window_s: 5.0                      # a reply drawn within this is active
+#     affinity_ttl_s: 21600                     # a binding outlives its last draw this long
+
+# ── The raw instrument: frozen and sliding references ────────────────────────
+# A raw request may ask `reference: frozen` (the card's version 2 fingerprint)
+# or `sliding` (a causal window over the card's own last W reads) instead of
+# the ideal byte. Every raw read of a tracked source feeds its window; nothing
+# is read for the window's sake. Every id in `sources` needs a VERSION 2
+# fingerprint (scripts/characterise.py) or the server does not start. Take
+# W and the age bound from the characterisation report (its recommended
+# window, at the card's real feed rate). See docs/INSTRUMENT.md.
+#   A frozen baseline sees a sustained push, and it also reads the card's
+#   drift as a push. A sliding baseline removes drift, and with it any push
+#   that lasts longer than the window.
+# reference:
+#   window_draws: 4096          # W
+#   window_max_age_s: 3600
+#   sources: ["dragonfly-0", "dragonfly-1"]
+
 profiles_defaults:
   chunk_bytes: 4096               # alternating paired-read chunk size
   max_skew_ns: 50000000           # pair-skew WARNING threshold (50 ms)
@@ -206,7 +239,7 @@ profiles_defaults:
 #   block_bytes: 2097152          # 2 MiB per draw (z ≈ 8192·δ sensitivity)
 #   default_integrator: bit_z     # serve path: bit_z | byte_z only
 #   secondaries: []               # aux stats per draw: cusum, rw_excursion
-#   sources: ["dragonfly-0"]      # ids drawable via PurityService
+#   sources: ["dragonfly-0", "dragonfly-1"]   # ids drawable via PurityService
 #
 # Background block-correlation monitor between two devices. Draws
 # report the latest value; stale (> max_age_s) or unavailable is served
@@ -233,8 +266,9 @@ profiles_defaults:
 # `qbert0g profiles pull`): source id, protocol, sequence_id, served
 # bytes, transform, per-input facts — hardware inputs carry raw_bytes /
 # chunk timestamps / flushed_bytes / error_present / error_bits (from the
-# chardev health snapshot); PRNG inputs carry seed / stream_offset_bytes /
-# model_sha256, so any pseudorandom involvement is explicit and greppable
+# chardev health snapshot); PRNG inputs carry keying / seed or control_seed /
+# reply_id or nonce / position / pool or model sha256, so any pseudorandom
+# involvement is explicit and greppable
 # (`"kind":"prng"`), and every PRNG-served block is regenerable offline.
 provenance:
   path: "./provenance.jsonl"

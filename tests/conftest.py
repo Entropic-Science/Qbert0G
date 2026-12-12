@@ -87,3 +87,37 @@ async def profile_server(tmp_path: Path) -> AsyncIterator[QbertServer]:
 @pytest.fixture
 def profile_address(profile_server: QbertServer) -> str:
     return f"127.0.0.1:{profile_server.port}"
+
+
+#: A version 2 fingerprint matching the mock device (os.urandom): a fair
+#: byte, no serial correlation, the model scale (no measured draw_sd).
+FP_V2 = {
+    "schema": 2,
+    "device_id": "mock",
+    "firmware": "none",
+    "ones_fraction": 0.5,
+    "byte_mean": 127.5,
+    "byte_std": 73.90027063549903,  # sqrt((256**2 - 1) / 12)
+    "bit_acf": {"1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0, "8": 0.0},
+    "neff_factor": 1.0,
+    "quantum_fraction_tier": "unrated",
+    "source_dumps_sha256": ["ab" * 32],
+    "fitted_utc": "2026-12-11T00:00:00+00:00",
+    "session_ref": "synthetic-test-fixture",
+    "byte_acf": {str(lag): 0.0 for lag in range(1, 17)},
+    "byte_neff_factor": 1.0,
+    "draw_sd": {},
+    "block_min_entropy_bits": 47.5,
+    "device_mode": "raw",
+}
+
+
+def write_fingerprint_v2(tmp_path: Path, device_id: str, **overrides) -> str:
+    """Write a version 2 fingerprint for *device_id*; returns its path."""
+    import json
+
+    data = dict(FP_V2, device_id=device_id)
+    data.update(overrides)
+    path = tmp_path / f"fp2-{device_id}.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)

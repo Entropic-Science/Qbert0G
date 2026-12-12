@@ -7,8 +7,10 @@ One YAML file, one :class:`Config` object, validated loudly at load time:
 - ``freshness.allow_pooling`` / ``allow_pregeneration`` must be ``false``
   — the server has no pooling to enable; the keys exist so the freshness
   contract is auditable from the config file alone.
-- ``post_processing.mode`` is a named mode (``raw`` / ``sha256`` /
-  ``raw_samples``), mapped to the qcc-cli ``-P`` integer at device init.
+- ``post_processing.mode`` is a named mode (``raw`` / ``raw_samples``),
+  mapped to the qcc-cli ``-P`` integer at device init. The device's own
+  whitening mode was retired: conditioning is chosen per request
+  (``conditioning:``, profiles.py).
 
 No global singleton: callers load a ``Config`` and pass it down.
 """
@@ -22,8 +24,16 @@ from pathlib import Path
 
 import yaml
 
-#: post_processing.mode name -> qcc-cli ``-P`` integer.
-POST_PROCESSING_MODES = {"sha256": 0, "raw": 1, "raw_samples": 2}
+#: post_processing.mode name -> qcc-cli ``-P`` integer. Mode 0 (the
+#: device's own whitening) was retired and is refused at load
+#: (:data:`POST_PROCESSING_RETIRED_MESSAGE`).
+POST_PROCESSING_MODES = {"raw": 1, "raw_samples": 2}
+
+#: The refusal of the retired device mode, globally or on a device.
+POST_PROCESSING_RETIRED_MESSAGE = (
+    "post_processing: sha256 was retired; the device runs in mode `raw` and "
+    "conditioning is selected per request"
+)
 
 #: Device types driven through pyqcc's qcc serial protocol.
 QCC_DEVICE_TYPES = frozenset({"firefly", "qcicada", "dragonfly"})
@@ -47,12 +57,59 @@ CONTROL_TYPES = frozenset({"prng_uniform", "prng_markov", "prng_resample"})
 # frozen recorded device pool (record with scripts/record_pool.py).
 
 #: Request-selected conditioning modes (profiles.py holds the normative
-#: transform). ``raw`` serves the measured bytes untouched.
-CONDITIONING_MODES = frozenset({"raw", "hash_truncate"})
+#: transform). ``raw`` serves the measured bytes untouched; ``aes128``
+#: encrypts every 16-byte block on its own under one public key and serves
+#: the first bytes of each result. A later variant gets a mode name of its
+#: own, so a record that says ``aes128;...`` never changes meaning.
+CONDITIONING_MODES = frozenset({"raw", "aes128"})
 
-#: Hashes hash_truncate may use -> digest size in bytes. All are stdlib
-#: ``hashlib`` names with a fixed-length digest.
-CONDITIONING_HASHES = {"sha256": 32, "sha512": 64, "sha3_256": 32, "blake2b": 64}
+#: AES block size in bytes.
+AES_BLOCK_BYTES = 16
+
+#: Bits discarded per block a request may name: whole bytes, at least half
+#: the block. Not configurable beyond this set (the operator may narrow it).
+DISCARD_BITS_ALLOWED = (64, 72, 80, 88, 96, 104, 112, 120)
+
+#: Default bits discarded: 80, so the first 48 bits (6 bytes) of each block
+#: are served.
+DEFAULT_DISCARD_BITS = 80
+
+#: Default key: 128 zero bits. The key is public, never a secret.
+DEFAULT_KEY = "0" * 32
+
+#: Refusal of a discard outside :data:`DISCARD_BITS_ALLOWED` (the half rule).
+HALF_RULE_MESSAGE = (
+    "Bits discarded must be a whole number of bytes between 64 and 120. "
+    "Serving more than half of each block may compromise the integrity of the signal."
+)
+
+#: Refusal of anything that still names the retired hash conditioning.
+RETIREMENT_MESSAGE = (
+    "`hash_truncate` conditioning (SHA-256, SHA-512, SHA3-256, BLAKE2b) was retired. "
+    "Use mode `aes128` with a key and the bits discarded."
+)
+
+#: The retired mode value, refused wherever it is named.
+RETIRED_CONDITIONING_MODE = "hash_truncate"
+
+#: Config keys of the retired ``conditioning:`` section.
+RETIRED_CONDITIONING_KEYS = frozenset(
+    {"hashes", "default_hash", "default_in_bytes", "default_keep_bytes", "max_in_bytes"}
+)
+
+_KEY_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def normalize_key(value: object) -> str:
+    """A 128-bit key as 32 lower-case hex characters, or :class:`ValueError`."""
+    text = str(value).strip()
+    if not _KEY_RE.match(text):
+        raise ValueError(
+            f"conditioning key must be exactly 128 bits (32 hexadecimal characters), "
+            f"got {text!r}"
+        )
+    return text.lower()
+
 
 #: Profile transform name -> required input count. The transform
 #: implementations live in profiles.py; the arity map lives HERE so
@@ -171,9 +228,11 @@ class DeviceConfig:
 class ControlConfig:
     """One seeded PRNG control source — pseudorandom, NOT quantum.
 
-    ``seed`` is a 128-bit hex literal (``0x`` + 32 digits), required so
-    every served block is regenerable offline from
-    ``(source_id, seed, stream_offset_bytes)``. ``model`` (npz path,
+    ``seed`` is a 128-bit hex literal (``0x`` + 32 digits), required: it
+    is the ``control_seed`` that keys a draw from the reply id (or a
+    nonce) when the request carries no seed of its own, so every served
+    block is regenerable offline from its provenance fact (see
+    :mod:`.controls`). ``model`` (npz path,
     ``prng_markov`` only) existence/validity is checked at control
     construction (server startup), not at config parse — the config
     must stay checkable on machines without the model file.
@@ -280,19 +339,62 @@ class ConditioningConfig:
 
     The daemon serves ``raw`` unless a request selects otherwise in its
     gRPC metadata, and it honors a selection only when ``allow_request``
-    is true. The ``default_*`` values fill parameters a ``hash_truncate``
-    request leaves out; ``max_in_bytes`` bounds how much raw input one
-    digest may consume. The normative rules (``keep_bytes`` at most half
-    the digest, ``in_bytes`` at least twice ``keep_bytes``) are not
-    configurable.
+    is true and the mode is in ``modes``. The ``default_*`` values fill
+    what an ``aes128`` request leaves out. ``discard_bits`` and ``keys``
+    narrow what a request may name; the half rule
+    (:data:`DISCARD_BITS_ALLOWED`) and the key length are not
+    configurable. ``keys`` is ``"any"`` or a tuple of permitted keys.
     """
 
-    allow_request: bool = False
-    hashes: tuple[str, ...] = tuple(sorted(CONDITIONING_HASHES))
-    default_hash: str = "sha256"
-    default_in_bytes: int = 128
-    default_keep_bytes: int = 16
-    max_in_bytes: int = 4096
+    allow_request: bool = True
+    modes: tuple[str, ...] = ("aes128",)
+    default_key: str = DEFAULT_KEY
+    default_discard_bits: int = DEFAULT_DISCARD_BITS
+    discard_bits: tuple[int, ...] = DISCARD_BITS_ALLOWED
+    keys: str | tuple[str, ...] = "any"
+
+    def key_permitted(self, key: str) -> bool:
+        """Whether *key* (normalized) may be named by a request."""
+        return self.keys == "any" or key in self.keys
+
+
+#: Raw references a request may name (spec 2.1). ``ideal`` does nothing on
+#: the server; ``frozen`` and ``sliding`` need a tracked source.
+RAW_REFERENCES = ("ideal", "frozen", "sliding")
+
+
+@dataclass
+class ReferenceConfig:
+    """The raw instrument's references (spec 5.4): one window per tracked source.
+
+    ``window_draws`` (W) and ``window_max_age_s`` bound the sliding
+    window; both are server settings, never chosen per request. Every id
+    in ``sources`` is a device or control with a version 2 fingerprint
+    (checked at server start), and only those sources can serve a
+    ``frozen`` or ``sliding`` reference.
+    """
+
+    window_draws: int = 4096  # W
+    window_max_age_s: float = 3600.0
+    sources: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PoolConfig:
+    """A pool of cards (spec 6.2): API keys bind to its id as to a device.
+
+    ``devices`` is in order of preference. A reply is bound to one card of
+    the pool from its first draw to its last (:mod:`.affinity`); a new
+    reply gets the online card with the fewest active replies, a tie going
+    to the earlier card. ``active_window_s`` is how recently a bound reply
+    must have drawn to count as active; ``affinity_ttl_s`` is how long a
+    binding outlives its last draw when no ``end_of_reply`` arrives.
+    """
+
+    id: str
+    devices: list[str]
+    active_window_s: float = 5.0
+    affinity_ttl_s: float = 21600.0
 
 
 @dataclass
@@ -314,6 +416,7 @@ class Config:
     devices: list[DeviceConfig] = field(default_factory=list)
     controls: list[ControlConfig] = field(default_factory=list)
     profiles: list[ProfileConfig] = field(default_factory=list)
+    pools: list[PoolConfig] = field(default_factory=list)
     profiles_defaults: ProfilesDefaultsConfig = field(default_factory=ProfilesDefaultsConfig)
     provenance: ProvenanceConfig = field(default_factory=ProvenanceConfig)
     database_path: str = "./qbert0g.db"
@@ -321,6 +424,7 @@ class Config:
     coherence: CoherenceConfig = field(default_factory=CoherenceConfig)
     purity: PurityConfig = field(default_factory=PurityConfig)
     conditioning: ConditioningConfig = field(default_factory=ConditioningConfig)
+    reference: ReferenceConfig = field(default_factory=ReferenceConfig)
 
     def qcc_mode_for(self, device: DeviceConfig) -> int:
         """The qcc-cli ``-P`` integer for *device* (override or global)."""
@@ -360,6 +464,7 @@ class Config:
                 "devices",
                 "controls",
                 "profiles",
+                "pools",
                 "profiles_defaults",
                 "provenance",
                 "database",
@@ -367,6 +472,7 @@ class Config:
                 "coherence",
                 "purity",
                 "conditioning",
+                "reference",
             },
         )
 
@@ -429,6 +535,8 @@ class Config:
         pp = data.get("post_processing", {}) or {}
         _check_keys("post_processing", pp, {"mode"})
         pp_mode = str(pp.get("mode", "raw"))
+        if pp_mode == "sha256":
+            raise ConfigError(POST_PROCESSING_RETIRED_MESSAGE)
         if pp_mode not in POST_PROCESSING_MODES:
             raise ConfigError(
                 f"post_processing.mode must be one of {sorted(POST_PROCESSING_MODES)}, "
@@ -469,6 +577,8 @@ class Config:
                 raise ConfigError(f"devices: duplicate id {dev['id']!r}")
             seen_ids.add(dev["id"])
             override = dev.get("post_processing")
+            if override == "sha256":
+                raise ConfigError(f"devices[{dev['id']}]: {POST_PROCESSING_RETIRED_MESSAGE}")
             if override is not None and override not in POST_PROCESSING_MODES:
                 raise ConfigError(
                     f"devices[{dev['id']}]: post_processing must be one of "
@@ -509,6 +619,7 @@ class Config:
         # bind to any of them interchangeably, so collisions are refused.
         controls = _parse_controls(data.get("controls", []) or [], seen_ids)
         profiles = _parse_profiles(data.get("profiles", []) or [], seen_ids)
+        pools = _parse_pools(data.get("pools", []) or [], seen_ids, devices=devices)
         profiles_defaults = _parse_profiles_defaults(data.get("profiles_defaults", {}) or {})
 
         prov = data.get("provenance", {}) or {}
@@ -537,6 +648,9 @@ class Config:
         )
         purity = _parse_purity(data.get("purity", {}) or {})
         conditioning = _parse_conditioning(data.get("conditioning", {}) or {})
+        reference = _parse_reference(
+            data.get("reference", {}) or {}, devices=devices, controls=controls
+        )
 
         return cls(
             server=server,
@@ -547,6 +661,7 @@ class Config:
             devices=devices,
             controls=controls,
             profiles=profiles,
+            pools=pools,
             profiles_defaults=profiles_defaults,
             provenance=provenance,
             database_path=str(db.get("path", "./qbert0g.db")),
@@ -554,6 +669,7 @@ class Config:
             coherence=coherence,
             purity=purity,
             conditioning=conditioning,
+            reference=reference,
         )
 
 
@@ -666,6 +782,74 @@ def _parse_profiles(entries: list, seen_ids: set[str]) -> list[ProfileConfig]:
             )
         )
     return profiles
+
+
+def _parse_pools(
+    entries: list, seen_ids: set[str], *, devices: list[DeviceConfig]
+) -> list[PoolConfig]:
+    """Validate the ``pools:`` section (cards served one reply per card).
+
+    A pool id joins the one id namespace of devices, controls and
+    profiles. Its members are configured devices (never a control or a
+    profile: a pool serves cards), and a device belongs to at most one
+    pool, so the count of active replies on a card is the count of one
+    pool's bindings.
+    """
+    if not isinstance(entries, list):
+        raise ConfigError("pools: must be a list of pools")
+    device_ids = {d.id for d in devices}
+    member_of: dict[str, str] = {}
+    pools: list[PoolConfig] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ConfigError("pools: every pool is a mapping with `id` and `devices`")
+        section = f"pools[{entry.get('id', '?')}]"
+        _check_keys(section, entry, {"id", "devices", "active_window_s", "affinity_ttl_s"})
+        if "id" not in entry or "devices" not in entry:
+            raise ConfigError("pools: every pool needs `id` and `devices`")
+        pool_id = str(entry["id"])
+        if pool_id in seen_ids:
+            raise ConfigError(
+                f"{section}: duplicate id {pool_id!r} — devices, controls, profiles "
+                "and pools share one id namespace"
+            )
+        seen_ids.add(pool_id)
+        members = entry["devices"]
+        if not isinstance(members, list) or not members:
+            raise ConfigError(f"{section}: `devices` must be a non-empty list of device ids")
+        members = [str(m) for m in members]
+        if len(set(members)) != len(members):
+            raise ConfigError(f"{section}: `devices` lists a device twice")
+        for member in members:
+            if member not in device_ids:
+                raise ConfigError(
+                    f"{section}: {member!r} is not a configured device (a pool holds cards, "
+                    "never a control, a profile or another pool)"
+                )
+            if member in member_of:
+                raise ConfigError(
+                    f"{section}: device {member!r} is already in pool {member_of[member]!r} "
+                    "(a device belongs to at most one pool)"
+                )
+            member_of[member] = pool_id
+        active_window_s = _positive_seconds(section, "active_window_s", entry, 5.0)
+        affinity_ttl_s = _positive_seconds(section, "affinity_ttl_s", entry, 21600.0)
+        pools.append(
+            PoolConfig(
+                id=pool_id,
+                devices=members,
+                active_window_s=active_window_s,
+                affinity_ttl_s=affinity_ttl_s,
+            )
+        )
+    return pools
+
+
+def _positive_seconds(section: str, key: str, entry: dict, default: float) -> float:
+    value = entry.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ConfigError(f"{section}: `{key}` must be a number of seconds > 0, got {value!r}")
+    return float(value)
 
 
 def _parse_parity_params(section: str, params: dict) -> tuple[tuple[int, ...], int, bool]:
@@ -848,6 +1032,51 @@ def _parse_coherence(
     return coherence
 
 
+def _parse_reference(
+    data: dict, *, devices: list[DeviceConfig], controls: list[ControlConfig]
+) -> ReferenceConfig:
+    """Validate the ``reference:`` section (the raw instrument, spec 5.4).
+
+    Structural checks only: each source is a configured device or control
+    that declares a ``fingerprint:`` path. That the file is version 2 is
+    checked when the server starts (fingerprint.load_reference_fingerprints).
+    """
+    _check_keys("reference", data, {"window_draws", "window_max_age_s", "sources"})
+    window_draws = data.get("window_draws", 4096)
+    if isinstance(window_draws, bool) or not isinstance(window_draws, int) or window_draws < 1:
+        raise ConfigError(
+            f"reference: `window_draws` must be an integer >= 1, got {window_draws!r}"
+        )
+    max_age = data.get("window_max_age_s", 3600.0)
+    if isinstance(max_age, bool) or not isinstance(max_age, (int, float)) or max_age <= 0:
+        raise ConfigError(f"reference: `window_max_age_s` must be > 0, got {max_age!r}")
+    sources = data.get("sources", []) or []
+    if not isinstance(sources, list):
+        raise ConfigError("reference: `sources` must be a list of device or control ids")
+    fingerprint_by_id = {d.id: d.fingerprint for d in devices}
+    fingerprint_by_id.update({c.id: c.fingerprint for c in controls})
+    seen: set[str] = set()
+    for source_id in sources:
+        if source_id in seen:
+            raise ConfigError(f"reference: duplicate sources entry {source_id!r}")
+        seen.add(source_id)
+        if source_id not in fingerprint_by_id:
+            raise ConfigError(
+                f"reference: sources entry {source_id!r} is not a configured device "
+                "or control (a reference belongs to the source that served the draw)"
+            )
+        if not fingerprint_by_id[source_id]:
+            raise ConfigError(
+                f"reference: sources entry {source_id!r} has no `fingerprint:` path — "
+                "a tracked source needs a version 2 fingerprint"
+            )
+    return ReferenceConfig(
+        window_draws=window_draws,
+        window_max_age_s=float(max_age),
+        sources=[str(s) for s in sources],
+    )
+
+
 def _parse_purity(data: dict) -> PurityConfig:
     """Validate the ``purity:`` section."""
     _check_keys("purity", data, {"verify_sigma"})
@@ -860,55 +1089,76 @@ def _parse_purity(data: dict) -> PurityConfig:
 def _parse_conditioning(data: dict) -> ConditioningConfig:
     """Validate the ``conditioning:`` section.
 
-    The defaults must themselves be a legal hash_truncate selection, so a
-    request that names only the mode can never fail on the server's own
-    configuration.
+    The defaults must themselves be a legal selection, so a request that
+    names only the mode can never fail on the server's own configuration.
+    A section left over from the hash era stops the server with the
+    retirement message.
     """
+    retired = sorted(RETIRED_CONDITIONING_KEYS & set(data))
+    if retired:
+        raise ConfigError(
+            f"conditioning: key(s) {retired} no longer exist. {RETIREMENT_MESSAGE} "
+            "Write `modes`, `default_key`, `default_discard_bits`, `discard_bits` "
+            "and `keys` instead."
+        )
     _check_keys(
         "conditioning",
         data,
-        {
-            "allow_request",
-            "hashes",
-            "default_hash",
-            "default_in_bytes",
-            "default_keep_bytes",
-            "max_in_bytes",
-        },
+        {"allow_request", "modes", "default_key", "default_discard_bits", "discard_bits", "keys"},
     )
-    hashes = tuple(str(h) for h in data.get("hashes", sorted(CONDITIONING_HASHES)) or [])
-    conditioning = ConditioningConfig(
-        allow_request=bool(data.get("allow_request", False)),
-        hashes=hashes,
-        default_hash=str(data.get("default_hash", "sha256")),
-        default_in_bytes=int(data.get("default_in_bytes", 128)),
-        default_keep_bytes=int(data.get("default_keep_bytes", 16)),
-        max_in_bytes=int(data.get("max_in_bytes", 4096)),
-    )
-    if not hashes:
-        raise ConfigError("conditioning: `hashes` must not be empty")
-    for name in hashes:
-        if name not in CONDITIONING_HASHES:
+    modes = tuple(str(m) for m in (data.get("modes", ["aes128"]) or []))
+    for mode in modes:
+        if mode == RETIRED_CONDITIONING_MODE:
+            raise ConfigError(f"conditioning: {RETIREMENT_MESSAGE}")
+        if mode not in CONDITIONING_MODES - {"raw"}:
             raise ConfigError(
-                f"conditioning: hashes entry {name!r} must be one of "
-                f"{sorted(CONDITIONING_HASHES)}"
+                f"conditioning: modes entry {mode!r} must be one of "
+                f"{sorted(CONDITIONING_MODES - {'raw'})} (raw is always allowed)"
             )
-    if conditioning.default_hash not in hashes:
+
+    def bits(value: object, where: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f"conditioning: {where} {value!r}: {HALF_RULE_MESSAGE}")
+        if value not in DISCARD_BITS_ALLOWED:
+            raise ConfigError(f"conditioning: {where} {value}: {HALF_RULE_MESSAGE}")
+        return value
+
+    discard_raw = data.get("discard_bits", list(DISCARD_BITS_ALLOWED))
+    if not isinstance(discard_raw, list) or not discard_raw:
+        raise ConfigError("conditioning: `discard_bits` must be a non-empty list")
+    discard_bits = tuple(bits(v, "discard_bits entry") for v in discard_raw)
+    default_discard_bits = bits(
+        data.get("default_discard_bits", DEFAULT_DISCARD_BITS), "default_discard_bits"
+    )
+    if default_discard_bits not in discard_bits:
         raise ConfigError(
-            f"conditioning: default_hash {conditioning.default_hash!r} is not in `hashes`"
+            f"conditioning: default_discard_bits {default_discard_bits} is not in `discard_bits`"
         )
-    digest_size = CONDITIONING_HASHES[conditioning.default_hash]
-    if not 1 <= conditioning.default_keep_bytes <= digest_size // 2:
-        raise ConfigError(
-            f"conditioning: default_keep_bytes must be between 1 and {digest_size // 2} "
-            f"for {conditioning.default_hash} (at least half of every digest is discarded)"
-        )
-    if conditioning.default_in_bytes < 2 * conditioning.default_keep_bytes:
-        raise ConfigError(
-            "conditioning: default_in_bytes must be at least 2 * default_keep_bytes"
-        )
-    if conditioning.max_in_bytes < conditioning.default_in_bytes:
-        raise ConfigError("conditioning: max_in_bytes must be >= default_in_bytes")
+
+    try:
+        default_key = normalize_key(data.get("default_key", DEFAULT_KEY))
+        keys_raw = data.get("keys", "any")
+        if keys_raw == "any":
+            keys: str | tuple[str, ...] = "any"
+        elif isinstance(keys_raw, list) and keys_raw:
+            keys = tuple(normalize_key(k) for k in keys_raw)
+        else:
+            raise ConfigError('conditioning: `keys` must be "any" or a non-empty list of keys')
+    except ValueError as exc:
+        if isinstance(exc, ConfigError):
+            raise
+        raise ConfigError(f"conditioning: {exc}") from None
+
+    conditioning = ConditioningConfig(
+        allow_request=bool(data.get("allow_request", True)),
+        modes=modes,
+        default_key=default_key,
+        default_discard_bits=default_discard_bits,
+        discard_bits=discard_bits,
+        keys=keys,
+    )
+    if not conditioning.key_permitted(default_key):
+        raise ConfigError(f"conditioning: default_key {default_key!r} is not in `keys`")
     return conditioning
 
 

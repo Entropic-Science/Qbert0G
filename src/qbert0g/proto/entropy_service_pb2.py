@@ -24,17 +24,17 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n#qbert0g/proto/entropy_service.proto\x12\nqr_entropy\";\n\x0e\x45ntropyRequest\x12\x14\n\x0c\x62ytes_needed\x18\x01 \x01(\x05\x12\x13\n\x0bsequence_id\x18\x02 \x01(\x03\"h\n\x0f\x45ntropyResponse\x12\x0c\n\x04\x64\x61ta\x18\x01 \x01(\x0c\x12\x13\n\x0bsequence_id\x18\x02 \x01(\x03\x12\x1f\n\x17generation_timestamp_ns\x18\x03 \x01(\x03\x12\x11\n\tdevice_id\x18\x04 \x01(\t2\xa5\x01\n\x0e\x45ntropyService\x12\x45\n\nGetEntropy\x12\x1a.qr_entropy.EntropyRequest\x1a\x1b.qr_entropy.EntropyResponse\x12L\n\rStreamEntropy\x12\x1a.qr_entropy.EntropyRequest\x1a\x1b.qr_entropy.EntropyResponse(\x01\x30\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n#qbert0g/proto/entropy_service.proto\x12\nqr_entropy\"\xd2\x01\n\x0e\x45ntropyRequest\x12\x14\n\x0c\x62ytes_needed\x18\x01 \x01(\x05\x12\x13\n\x0bsequence_id\x18\x02 \x01(\x03\x12\x10\n\x08reply_id\x18\x03 \x01(\t\x12\x13\n\x0btoken_index\x18\x04 \x01(\r\x12\x0c\n\x04seed\x18\x05 \x01(\x04\x12\x10\n\x08has_seed\x18\x06 \x01(\x08\x12\x15\n\rrequest_class\x18\x07 \x01(\t\x12\x11\n\treference\x18\x08 \x01(\t\x12\x0e\n\x06\x64\x65vice\x18\t \x01(\t\x12\x14\n\x0c\x65nd_of_reply\x18\n \x01(\x08\"\xfb\x02\n\x0f\x45ntropyResponse\x12\x0c\n\x04\x64\x61ta\x18\x01 \x01(\x0c\x12\x13\n\x0bsequence_id\x18\x02 \x01(\x03\x12\x1f\n\x17generation_timestamp_ns\x18\x03 \x01(\x03\x12\x11\n\tdevice_id\x18\x04 \x01(\t\x12\x11\n\tapi_level\x18\x05 \x01(\r\x12\x0e\n\x06keying\x18\x06 \x01(\t\x12\x13\n\x0bref_applied\x18\x07 \x01(\t\x12\x10\n\x08ref_stat\x18\x08 \x01(\x01\x12\x10\n\x08ref_mean\x18\t \x01(\x01\x12\x0e\n\x06ref_se\x18\n \x01(\x01\x12\x10\n\x08z_frozen\x18\x0b \x01(\x01\x12\x11\n\tz_sliding\x18\x0c \x01(\x01\x12\x13\n\x0bhas_sliding\x18\r \x01(\x08\x12\x1e\n\x16ref_fingerprint_sha256\x18\x0e \x01(\t\x12\x18\n\x10ref_window_draws\x18\x0f \x01(\r\x12\x17\n\x0fref_window_fill\x18\x10 \x01(\r\x12\x18\n\x10ref_window_bytes\x18\x11 \x01(\x04\x32\xa5\x01\n\x0e\x45ntropyService\x12\x45\n\nGetEntropy\x12\x1a.qr_entropy.EntropyRequest\x1a\x1b.qr_entropy.EntropyResponse\x12L\n\rStreamEntropy\x12\x1a.qr_entropy.EntropyRequest\x1a\x1b.qr_entropy.EntropyResponse(\x01\x30\x01\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'qbert0g.proto.entropy_service_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_ENTROPYREQUEST']._serialized_start=51
-  _globals['_ENTROPYREQUEST']._serialized_end=110
-  _globals['_ENTROPYRESPONSE']._serialized_start=112
-  _globals['_ENTROPYRESPONSE']._serialized_end=216
-  _globals['_ENTROPYSERVICE']._serialized_start=219
-  _globals['_ENTROPYSERVICE']._serialized_end=384
+  _globals['_ENTROPYREQUEST']._serialized_start=52
+  _globals['_ENTROPYREQUEST']._serialized_end=262
+  _globals['_ENTROPYRESPONSE']._serialized_start=265
+  _globals['_ENTROPYRESPONSE']._serialized_end=644
+  _globals['_ENTROPYSERVICE']._serialized_start=647
+  _globals['_ENTROPYSERVICE']._serialized_end=812
 # @@protoc_insertion_point(module_scope)

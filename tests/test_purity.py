@@ -36,10 +36,10 @@ class TestDeviceLabels:
         [
             ("firefly", "raw", Origin.QUANTUM, Integrity.INTACT, Processing.RAW),
             ("dragonfly", "raw_samples", Origin.QUANTUM, Integrity.INTACT, Processing.RAW),
-            ("qcicada", "sha256", Origin.QUANTUM, Integrity.SCRAMBLED, Processing.UNIFORM),
+            ("qcicada", "raw", Origin.QUANTUM, Integrity.INTACT, Processing.RAW),
             ("chardev", None, Origin.QUANTUM, Integrity.INTACT, Processing.RAW),
             ("mock", "raw", Origin.TRUE_RANDOM, Integrity.INTACT, Processing.RAW),
-            ("mock", "sha256", Origin.TRUE_RANDOM, Integrity.SCRAMBLED, Processing.UNIFORM),
+            ("mock", "raw_samples", Origin.TRUE_RANDOM, Integrity.INTACT, Processing.RAW),
         ],
     )
     def test_device_matrix(self, device_type, mode, origin, integrity, processing):
@@ -54,6 +54,12 @@ class TestDeviceLabels:
         assert derive_static_label("device", "dragonfly", "raw").quantum_fraction_tier == "unrated"
         label = derive_static_label("device", "dragonfly", "raw", fingerprint=_fp("98+"))
         assert label.quantum_fraction_tier == "98+"
+
+    def test_retired_device_mode_has_no_scrambled_branch(self):
+        """The label no longer knows the retired mode: every device is intact/raw."""
+        for mode in ("raw", "raw_samples", None):
+            label = derive_static_label("device", "dragonfly", mode)
+            assert (label.integrity, label.processing) == (Integrity.INTACT, Processing.RAW)
 
     def test_device_type_required(self):
         with pytest.raises(ValueError, match="device_type"):
@@ -102,9 +108,13 @@ class TestProfileLabels:
         assert label.origin is Origin.TRUE_RANDOM
 
     def test_any_scrambled_input_scrambles_the_profile(self):
-        # sha256 anywhere in the path => scrambled; the transform
+        # A scrambled input anywhere in the path => scrambled; the transform
         # itself (xnor/parity: invertible-arithmetic-class) keeps intact.
-        scrambled = self._device(mode="sha256")
+        # No device mode derives a scrambled label any more (the device's
+        # own whitening was retired), so the input label is built directly.
+        scrambled = EntropyLabel(
+            Origin.QUANTUM, Integrity.SCRAMBLED, Processing.UNIFORM, False, "unrated"
+        )
         label = derive_static_label("profile", input_labels=(self._device(), scrambled))
         assert label.integrity is Integrity.SCRAMBLED
         assert label.processing is Processing.UNIFORM  # most-processed input wins

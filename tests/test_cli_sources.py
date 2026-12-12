@@ -7,7 +7,7 @@ The acceptance slice is deliberately DISTRIBUTION-AGNOSTIC: no entropy or
 uniformity threshold is ever a pass criterion on served output (matched,
 fitted PRNG controls are legitimately non-uniform). The pipeline proof is
 byte-identity: regenerate the served block offline from NOTHING but its
-provenance record (seeds + stream_offset_bytes + the normative xnor).
+provenance record (keying facts + the normative xnor).
 """
 
 import hashlib
@@ -20,7 +20,7 @@ import yaml
 from conftest import SEED_A, SEED_B
 
 from qbert0g.cli import main, render_watch_sample
-from qbert0g.controls import uniform_stream_bytes
+from qbert0g.controls import regenerate
 from qbert0g.profiles import xnor
 from qbert0g.purity import EntropyLabel
 
@@ -38,6 +38,7 @@ def _write_config(tmp_path: Path) -> Path:
             {"id": "pp-match", "transform": "xnor", "inputs": ["prng-a", "prng-b"]},
             {"id": "raw-mock", "transform": "identity", "inputs": ["mock-0"]},
         ],
+        "pools": [{"id": "cards", "devices": ["mock-0", "mock-1"]}],
         "provenance": {"path": str(tmp_path / "provenance.jsonl")},
     }
     path = tmp_path / "config.yaml"
@@ -100,6 +101,7 @@ class TestSourcesList:
         assert "prng-a" in out and "prng" in out
         assert "pp-match" in out and "xnor" in out and "prng-a,prng-b" in out
         assert "ready" in out and "online" in out
+        assert "cards" in out and "pool" in out and "mock-0,mock-1" in out
 
 
 class TestProfilesPull:
@@ -137,13 +139,28 @@ class TestProfilesPull:
             (tmp_path / "provenance.jsonl").read_text().splitlines()[-1]
         )
         assert record["transform"] == "xnor"
-        streams = [
-            uniform_stream_bytes(
-                int(fact["seed"], 16), fact["stream_offset_bytes"], record["served_bytes"]
-            )
-            for fact in record["inputs"]
-        ]
+        # `profiles pull` sends no draw context: each control input is keyed
+        # by the nonce row (its own control seed + the request's nonce).
+        assert [f["keying"] for f in record["inputs"]] == ["nonce", "nonce"]
+        assert record["inputs"][0]["nonce"] == record["inputs"][1]["nonce"]
+        streams = [regenerate(fact) for fact in record["inputs"]]
+        assert streams[0] != streams[1]
         assert served == xnor(streams[0], streams[1])
+
+    def test_control_pull_without_context_uses_the_nonce_row(self, tmp_path):
+        config = _write_config(tmp_path)
+        out_file = tmp_path / "ctl.bin"
+        for _ in range(2):
+            main([
+                "profiles", "--config", str(config), "pull",
+                "--id", "prng-a", "--bytes", "4800", "--out", str(out_file),
+            ])
+        lines = (tmp_path / "provenance.jsonl").read_text().splitlines()
+        first, second = (json.loads(line)["inputs"][0] for line in lines[-2:])
+        assert first["keying"] == second["keying"] == "nonce"
+        assert first["control_seed"] == SEED_A and first["position"] == 0
+        assert first["nonce"] != second["nonce"]  # a fresh nonce per request
+        assert out_file.read_bytes() == regenerate(second)
 
 
 class TestSourcesWatch:
@@ -296,7 +313,8 @@ class TestCoherenceNull:
         }
         assert [p["id"] for p in data["pair"]] == ["prng-a", "prng-b"]
         assert data["pair"][0]["seed"] == SEED_A
-        assert data["pair"][0]["stream_offset_bytes_start"] == 0
+        assert data["pair"][0]["generator"] == "philox;key=seed;counter=[0,0,0,evaluation]"
+        assert "stream_offset_bytes_start" not in data["pair"][0]
         assert data["evaluations_requested"] == 50
         assert data["evaluations_valid"] == 50
         assert data["evaluations_invalid"] == 0
@@ -334,7 +352,7 @@ class TestCoherenceNull:
             ])
         assert excinfo.value.code == 2
         err = capsys.readouterr().err
-        assert "prng_uniform" in err and "O(offset)" in err
+        assert "prng_uniform" in err
 
     def test_non_control_id_is_refused(self, tmp_path, capsys):
         config = _write_config(tmp_path)
@@ -390,3 +408,25 @@ class TestSourcesDescribe:
             main(["sources", "--config", str(config), "describe", "nope"])
         assert excinfo.value.code == 2
         assert "not a configured" in capsys.readouterr().err
+
+    def test_a_pool_is_refused_with_its_cards(self, tmp_path, capsys):
+        config = _write_config(tmp_path)
+        with pytest.raises(SystemExit) as excinfo:
+            main(["sources", "--config", str(config), "describe", "cards"])
+        assert excinfo.value.code == 2
+        assert "pool of cards (mock-0, mock-1)" in capsys.readouterr().err
+
+
+class TestKeysBindToAPool:
+    def test_create_and_update_with_a_pool_id(self, tmp_path, capsys):
+        config = _write_config(tmp_path)
+        main(["keys", "--config", str(config), "create", "--name", "engine", "--device", "mock-0"])
+        out = capsys.readouterr().out
+        key_id = next(
+            line.split(":", 1)[1].strip() for line in out.splitlines() if "ID:" in line
+        )
+        main(["keys", "--config", str(config), "update", "--id", key_id, "--device", "cards"])
+        out = capsys.readouterr().out
+        assert "Device:             cards" in out
+        main(["keys", "--config", str(config), "list"])
+        assert "cards" in capsys.readouterr().out

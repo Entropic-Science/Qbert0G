@@ -39,11 +39,16 @@ from dataclasses import dataclass
 import grpc
 from grpc import aio
 
+from .baseline import BaselineTracker
 from .coherence import CoherenceMonitor
 from .config import Config, IntegrationConfig, PurityConfig
 from .database import Database
 from .devices import DeviceManager, DeviceState, DeviceStatus
-from .fingerprint import Fingerprint, load_config_fingerprints
+from .fingerprint import (
+    Fingerprint,
+    load_config_fingerprints,
+    load_reference_fingerprints,
+)
 from .gate import Measurement, RequestGate
 from .integrators import integrate
 from .profiles import CONDITIONING_APPLIED_HEADER
@@ -62,7 +67,7 @@ from .purity import (
     derive_static_label,
     resolve_request_bits,
 )
-from .sources import SourceRead, SourceRouter
+from .sources import DrawContext, SourceRead, SourceRouter
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +83,23 @@ async def _echo_conditioning(context: grpc.aio.ServicerContext, m: Measurement) 
         await context.send_initial_metadata(
             ((CONDITIONING_APPLIED_HEADER, m.conditioning_echo),)
         )
+
+
+#: ``EntropyResponse.api_level`` of this contract (spec 2.3); an older
+#: server leaves the field at 0.
+API_LEVEL = 2
+
+
+def draw_context(request: entropy_service_pb2.EntropyRequest) -> DrawContext:
+    """The draw context carried by an EntropyRequest (fields 3 to 9)."""
+    return DrawContext(
+        reply_id=request.reply_id,
+        token_index=request.token_index,
+        seed=request.seed if request.has_seed else None,
+        request_class=request.request_class or "interactive",
+        reference=request.reference,
+        device=request.device,
+    )
 
 
 class QuantumRNGServicer(qrng_pb2_grpc.QuantumRNGServicer):
@@ -98,6 +120,33 @@ class QuantumRNGServicer(qrng_pb2_grpc.QuantumRNGServicer):
         )
 
 
+def reference_fields(m: Measurement) -> dict:
+    """EntropyResponse fields 7 to 17 (spec 2.3) of one measurement.
+
+    The statistic and both ``z`` travel whenever a tracked source served
+    a raw request, whatever was asked (R34); ``ref_applied``, ``ref_mean``
+    and ``ref_se`` only when a frozen or sliding reference was asked.
+    """
+    obs = m.observation
+    if obs is None:
+        return {}
+    fields: dict = {
+        "ref_stat": obs.stat,
+        "z_frozen": obs.z_frozen,
+        "has_sliding": obs.has_sliding,
+        "ref_fingerprint_sha256": obs.fingerprint_sha256,
+        "ref_window_draws": obs.window_draws,
+        "ref_window_fill": obs.window_fill,
+        "ref_window_bytes": obs.window_bytes,
+    }
+    if obs.z_sliding is not None:
+        fields["z_sliding"] = obs.z_sliding
+    if m.reference is not None:
+        applied, mean, se = m.reference
+        fields.update(ref_applied=applied, ref_mean=mean, ref_se=se)
+    return fields
+
+
 class EntropyServicer(entropy_service_pb2_grpc.EntropyServiceServicer):
     """The ``qr_entropy.EntropyService`` — qr-sampler's native protocol.
 
@@ -114,16 +163,7 @@ class EntropyServicer(entropy_service_pb2_grpc.EntropyServiceServicer):
         request: entropy_service_pb2.EntropyRequest,
         context: grpc.aio.ServicerContext,
     ) -> entropy_service_pb2.EntropyResponse:
-        m = await self._gate.measure(
-            context, request.bytes_needed, protocol="qr_entropy", sequence_id=request.sequence_id
-        )
-        await _echo_conditioning(context, m)
-        return entropy_service_pb2.EntropyResponse(
-            data=m.data,
-            sequence_id=request.sequence_id,
-            generation_timestamp_ns=m.timestamp_ns,
-            device_id=m.device_id,
-        )
+        return await self._serve(request, context, echo=True)
 
     async def StreamEntropy(self, request_iterator, context: grpc.aio.ServicerContext):
         """Persistent bidirectional stream: one response per request.
@@ -135,23 +175,46 @@ class EntropyServicer(entropy_service_pb2_grpc.EntropyServiceServicer):
         """
         echoed = False
         async for request in request_iterator:
-            m = await self._gate.measure(
-                context,
-                request.bytes_needed,
-                protocol="qr_entropy",
-                sequence_id=request.sequence_id,
-            )
-            if not echoed:
-                # Conditioning comes from the stream's invocation metadata,
-                # so it is the same for every message: echo it once.
-                await _echo_conditioning(context, m)
+            # Conditioning comes from the stream's invocation metadata, so
+            # it is the same for every message: echo it once, on the first
+            # message that read bytes.
+            response = await self._serve(request, context, echo=not echoed)
+            if not request.end_of_reply:
                 echoed = True
-            yield entropy_service_pb2.EntropyResponse(
-                data=m.data,
-                sequence_id=request.sequence_id,
-                generation_timestamp_ns=m.timestamp_ns,
-                device_id=m.device_id,
+            yield response
+
+    async def _serve(
+        self,
+        request: entropy_service_pb2.EntropyRequest,
+        context: grpc.aio.ServicerContext,
+        *,
+        echo: bool,
+    ) -> entropy_service_pb2.EntropyResponse:
+        """One EntropyRequest: the draw context in, ``api_level`` 2 out."""
+        if request.end_of_reply:
+            # No read and no error: the message only ends the reply.
+            await self._gate.end_of_reply(context, request.reply_id)
+            return entropy_service_pb2.EntropyResponse(
+                sequence_id=request.sequence_id, api_level=API_LEVEL
             )
+        m = await self._gate.measure(
+            context,
+            request.bytes_needed,
+            protocol="qr_entropy",
+            sequence_id=request.sequence_id,
+            draw=draw_context(request),
+        )
+        if echo:
+            await _echo_conditioning(context, m)
+        return entropy_service_pb2.EntropyResponse(
+            data=m.data,
+            sequence_id=request.sequence_id,
+            generation_timestamp_ns=m.timestamp_ns,
+            device_id=m.device_id,
+            api_level=API_LEVEL,
+            keying=m.keying,
+            **reference_fields(m),
+        )
 
 
 @dataclass(frozen=True)
@@ -401,6 +464,7 @@ class QbertServer:
         self.db = Database(config.database_path)
         self.devices = DeviceManager(config)
         self.router: SourceRouter | None = None  # built in start() (controls need model files)
+        self.baseline: BaselineTracker | None = None  # built in start() (fingerprints)
         self.qpi: QpiContext | None = None  # built in start() (fingerprints need files)
         self.coherence_monitor: CoherenceMonitor | None = None  # when coherence.enabled
         self.port: int | None = None  # actual TCP port after start()
@@ -409,6 +473,20 @@ class QbertServer:
     async def start(self) -> None:
         """Connect the DB, initialize devices, bind, and start serving."""
         config = self.config
+
+        # The raw instrument: every reference.sources id needs a version 2
+        # fingerprint, or the server does not start (spec 5.4).
+        # Checked first, before any device or the database is opened.
+        reference_fps = load_reference_fingerprints(config)
+        if reference_fps:
+            self.baseline = BaselineTracker.from_config(config.reference, reference_fps)
+            logger.info(
+                "Raw references: %d tracked source(s) (%s), W=%d, max age %.0fs",
+                len(reference_fps),
+                ",".join(reference_fps),
+                config.reference.window_draws,
+                config.reference.window_max_age_s,
+            )
 
         await self.db.connect(bootstrap_admin_key=config.auth.api_key)
         logger.info("Database connected (%s)", config.database_path)
@@ -444,12 +522,13 @@ class QbertServer:
 
         # Fails loudly on a broken control (e.g. missing Markov model):
         # never start serving with a silently absent experiment arm.
-        self.router = SourceRouter(config, self.devices)
+        self.router = SourceRouter(config, self.devices, baseline=self.baseline)
         logger.info(
-            "Source namespace: %d device(s), %d control(s), %d profile(s)",
+            "Source namespace: %d device(s), %d control(s), %d profile(s), %d pool(s)",
             len(self.devices.devices),
             len(config.controls),
             len(config.profiles),
+            len(config.pools),
         )
 
         server = aio.server(

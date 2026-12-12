@@ -46,15 +46,20 @@ them directly for the offline commands (`draws pull`, `coherence null`,
   single pre-measurement seam for all device types. The SourceRouter seam
   (`acquire_for_profile` + `read_chunk_locked`) holds ONE device with a
   single request-start flush for chunked paired reads.
-- `controls.py` — seeded PRNG sources (`prng_uniform`, `prng_markov`,
-  `prng_resample`), loudly NOT quantum; every served block regenerable
-  offline from `(id, seed, stream_offset_bytes)` — for `prng_resample`
-  from `(pool, seed, draw_index, n)`: it serves PRNG-chosen contiguous
-  windows of a frozen recorded device pool.
+- `controls.py` — keyed PRNG sources (`prng_uniform`, `prng_markov`,
+  `prng_resample`), loudly NOT quantum and holding no state between
+  draws: one draw is a pure function of a key and a position through
+  `Philox(key=key, counter=[0, 0, 0, position])` (the generator of
+  qr-sampler's `entropy/seeded.py`). The key is the request's seed, or is
+  derived from the control seed and the reply id, or from a per-request
+  nonce (`keying_for`). Every served block is regenerable offline from its
+  provenance fact (`controls.regenerate`, plus the pool or the model file).
+  No lock: concurrent draws cannot change each other's bytes.
 - `profiles.py` — pure NORMATIVE transforms (`identity`, `xnor`, `parity`;
   bit order = numpy unpackbits/packbits, MSB first) + the `Profile`
-  descriptor, and the request-selected `hash_truncate` conditioning
-  (`Conditioning`, metadata parsing, the fixed truncation rules). No I/O.
+  descriptor, and the request-selected `aes128` conditioning
+  (`Conditioning`, `aes128_truncate`, metadata parsing, the half rule). No
+  I/O beyond the AES call (`cryptography`).
 - `sources.py` — `SourceRouter`: ONE id namespace over devices + controls +
   profiles; paired-read choreography (lexicographic lock order, alternating
   chunks, skew measurement); `ProvenanceLog` (append-only JSONL, one record
@@ -63,7 +68,15 @@ them directly for the offline commands (`draws pull`, `coherence null`,
   `sources watch` bitstream viewer, through the same paired-read path).
 - `fingerprint.py` — frozen per-source statistical baselines (QPI):
   `load_fingerprint(path) -> (Fingerprint, sha256)`, loud validation incl. a
-  neff-vs-ACF cross-check. Fitted offline by `scripts/fit_fingerprint.py`.
+  neff-vs-ACF cross-check. Version 2 files (`schema: 2`) serve referenced
+  raw draws. Fitted offline by `scripts/characterise.py` (version 2, with the
+  report) or `scripts/fit_fingerprint.py` (its thin entry point; version 1
+  from plain dumps).
+- `baseline.py` — the frozen and sliding references of a raw draw
+  (`BaselineTracker.observe`); imports `config` and `fingerprint` only, no
+  I/O. The offline scripts use it, so their numbers are the server's.
+  `docs/INSTRUMENT.md` describes the instrument; keep it in step with
+  `baseline.py`, `fingerprint.py` and the scripts.
 - `integrators.py` — pure integration statistics `integrate(name, raw, fp)
   -> IntegrationResult(z, u, aux)`; the name sets (`INTEGRATOR_TYPES` /
   `SERVE_INTEGRATORS` / `AUX_INTEGRATORS`) live in `config.py`.
@@ -111,9 +124,12 @@ Load-bearing details:
    research contract** for qthought (raw noise, freshly measured, never
    pooled). Config guards (`allow_pooling: false`, unknown-key rejection)
    keep this auditable; don't weaken them. Raw is what every request gets
-   unless it asks otherwise: `hash_truncate` is selected per request in
-   gRPC metadata, never by a server default, and is always echoed
-   (`qr-conditioning-applied`) and recorded in provenance.
+   unless it asks otherwise: `aes128` is selected per request in gRPC
+   metadata, never by a server default, and is always echoed
+   (`qr-conditioning-applied`) and recorded in provenance. The device mode
+   stays `raw` (Crypta Labs mode 1); the card's own whitening mode is refused
+   at load. `raw_samples` is accepted, but the AES discard was sized for
+   mode 1.
 5. **Entropy locality is deployment policy, not code**: binding `0.0.0.0` is
    allowed but warned. qthought deployments bind loopback/UDS only.
 6. **Profiles never fail over.** An experiment arm's composition is fixed:
@@ -132,7 +148,9 @@ Load-bearing details:
    and null pins run on synthetic/mock data at the transform level).
 9. **Fingerprints are frozen at load.** No runtime baseline adaptation — a
    drifting baseline absorbs exactly the sustained signal the integrators
-   exist to see. `load_fingerprint` refuses silently edited files (neff-vs-ACF
+   exist to see. The `sliding` reference of a raw draw is a separate,
+   request-selected window (`baseline.py`), never a change to the
+   fingerprint, and it is fed only by reads that were made anyway. `load_fingerprint` refuses silently edited files (neff-vs-ACF
    cross-check); re-characterization is an operator action between runs.
 10. **`coherence_valid` is never faked.** Monitor absent, disabled, stale
     (`max_age_s`), or never computed ⇒ `coherence_valid=false` on the draw —
@@ -151,15 +169,23 @@ Load-bearing details:
     for ids in `integration.sources`. Success responses never carry `u`
     outside `(1e-10, 1 - 1e-10)`; `sequence_id` is echoed verbatim.
 
-13. **Hashing is always truncated, explicit and recorded.** `hash_truncate`
-    keeps at most half of every digest (`keep_bytes <= digest // 2`) and
-    reads at least twice what it yields (`in_bytes >= 2 * keep_bytes`);
-    both rules are code, not config. It never applies unless the request
-    asked for it, never to a PurityService draw (integrators are referenced
-    to the raw fingerprint), and it never changes a source's `kind` — a
-    hashed PRNG control is still `"prng"`. The provenance record carries
-    the parameters and the raw block's sha256, so replay is: regenerate or
-    load the raw block, re-apply, compare bytes.
+13. **Conditioning is AES-128 per block, truncated, explicit and recorded.**
+    `aes128` encrypts every 16-byte raw block on its own under one public
+    key (default zeros) and serves the first `(128 - discard_bits) / 8`
+    bytes of each result (default 80 bits discarded, 6 bytes served): no
+    chaining, no counter, no key renewal, no secret. The bits discarded are
+    whole bytes between 64 and 120 (`DISCARD_BITS_ALLOWED`) — code, not
+    config; the operator can only narrow them. The key is public: never
+    redacted, never in a secret store, echoed and recorded in full. It never
+    applies unless the request asked for it, never to a PurityService draw
+    (integrators are referenced to the raw fingerprint), and it never
+    changes a source's `kind` — a conditioned PRNG control is still
+    `"prng"`. The provenance record carries the mode, key, bits discarded,
+    the raw block's sha256 and `served_sha256`, so replay is: regenerate or
+    load the raw block, re-apply `aes128_truncate`, compare with
+    `served_sha256` (`scripts/conditioning_check.py replay`). Any other
+    conditioning is refused with the retirement message, never served raw
+    in its place.
 14. **A `prng_resample` pool is frozen and never fed from live reads.** The
     control serves windows of a file recorded before the run; it holds no
     rolling buffer. That is what keeps it a control (nothing measured at
@@ -184,14 +210,14 @@ Load-bearing details:
   in `Profile.apply`/`raw_bytes_needed` + param validation in
   `config._parse_profiles` if it takes params + golden-vector tests. The
   SourceRouter needs no changes unless the read choreography differs.
-- **New control type**: class in `controls.py` exposing `read(n)`,
-  `stream_offset_bytes`, `kind = "prng"` and a `config` attr; register in
-  `make_control` + `config.py:CONTROL_TYPES`. Keep it seeded and offline-
-  regenerable — record whatever facts regeneration needs in the provenance
-  fact (see `SourceRouter._control_bytes`).
-- **New conditioning mode or hash**: mode name in
-  `config.py:CONDITIONING_MODES` (hash + digest size in
-  `CONDITIONING_HASHES`), pure function in `profiles.py`, branches in
+- **New control type**: a pure function of `(key, position, n)` in
+  `controls.py`, a branch in `Control.draw` (returning the type's extra
+  provenance facts) and in `controls.regenerate`, and the type in
+  `config.py:CONTROL_TYPES`. No state between draws: whatever regeneration
+  needs goes in the provenance fact (see `SourceRouter._control_bytes`).
+- **New conditioning mode** (for example `aes256`, a new name, never a
+  parameter of `aes128`): mode name in `config.py:CONDITIONING_MODES`, pure
+  function in `profiles.py`, branches in
   `Conditioning.raw_bytes_needed` / `apply` / `canonical`, validation in
   `validate_conditioning`, golden vectors + a provenance-replay test in
   `tests/test_conditioning.py`. The gate needs no change. Mirror the
@@ -227,6 +253,14 @@ Load-bearing details:
   (`pip install -e ../qr-sampler`) to run the full contract.
 
 ## Gotchas
+
+- Scripts under `scripts/` are not a package; tests load them by file path
+  (`importlib.util.spec_from_file_location`). Register the module in
+  `sys.modules` before `exec_module`, or a `@dataclass` in it fails to build.
+  A script must do nothing on import, and nothing a test runs may need the
+  box: `record_dump.record` and the `throughput_check` measuring functions
+  take their reader and their "generate at concurrency c" callables as
+  arguments, so tests pass fakes.
 
 - Generated `*_pb2*.py` files are committed and excluded from ruff; never
   hand-edit them.

@@ -5,10 +5,10 @@ Subcommands:
 - ``qbert0g serve [--config PATH]`` — run the gRPC server.
 - ``qbert0g keys <list|create|update|enable|disable|delete|usage> ...``
   — manage API keys in the server's SQLite store. Keys bind to ANY
-  source id: device, PRNG control, or profile.
+  source id: device, PRNG control, profile, or pool of cards.
 - ``qbert0g check-config [--config PATH]`` — validate the config file
   and print the resolved shape without starting anything.
-- ``qbert0g sources list`` — every source in the namespace (devices,
+- ``qbert0g sources list`` — every source in the namespace (devices, pools,
   controls, profiles) with kind, transform, inputs and availability.
 - ``qbert0g sources watch --ids A[,B]`` — live bitstream viewer for
   eyeballing generation-vs-display timing and cross-device synchrony
@@ -475,7 +475,7 @@ def _run_coherence_null(args: argparse.Namespace) -> None:
         if entry.type != "prng_uniform":
             print(
                 f"Error: control {control_id!r} is {entry.type!r} — the null pair must "
-                "be prng_uniform (O(1)-seekable); markov regeneration is O(offset)",
+                "be prng_uniform",
                 file=sys.stderr,
             )
             raise SystemExit(2)
@@ -490,24 +490,26 @@ def _run_coherence_null(args: argparse.Namespace) -> None:
     import numpy as np  # deferred: numpy is heavy for --help
 
     from .coherence import CoherenceInvalidError, block_correlation
-    from .controls import make_control
+    from .controls import uniform_bytes
 
-    controls = {control_id: make_control(control_cfg[control_id]) for control_id in ids}
+    # Each side keys the generator with its control's seed; evaluation i
+    # reads position i, so the whole null is regenerable from the seeds.
+    keys = [control_cfg[control_id].seed_int for control_id in ids]
     pair_facts = [
         {
             "id": control_id,
             "type": "prng_uniform",
             "seed": control_cfg[control_id].seed,
-            "stream_offset_bytes_start": controls[control_id].stream_offset_bytes,
+            "generator": "philox;key=seed;counter=[0,0,0,evaluation]",
         }
         for control_id in ids
     ]
     need = cfg.blocks_per_side * cfg.block_bytes
     z_values: list[float] = []
     invalid = 0
-    for _ in range(evaluations):
-        side_a = controls[ids[0]].read(need)
-        side_b = controls[ids[1]].read(need)
+    for evaluation in range(evaluations):
+        side_a = uniform_bytes(keys[0], evaluation, need)
+        side_b = uniform_bytes(keys[1], evaluation, need)
         try:
             _r, _lag, z_c, _k_eff = block_correlation(
                 side_a,
@@ -603,6 +605,14 @@ def _static_label_and_fingerprint(config: Config, source_id: str):
         label = derive_static_label("profile", input_labels=input_labels)
         kind = f"profile ({profile.transform} over {','.join(profile.inputs)})"
         return kind, label, "", ""  # profiles carry no fingerprint of their own
+    pool = next((p for p in config.pools if p.id == source_id), None)
+    if pool is not None:
+        print(
+            f"Error: {source_id!r} is a pool of cards ({', '.join(pool.devices)}); "
+            "describe one of its cards",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     print(
         f"Error: {source_id!r} is not a configured device, control, or profile",
         file=sys.stderr,
@@ -716,7 +726,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument(
         "--device",
         required=True,
-        help="Primary source ID — a device, PRNG control, or profile "
+        help="Primary source ID — a device, PRNG control, profile, or pool of cards "
         "(or * for any available device)",
     )
     p_create.add_argument("--admin", action="store_true", help="Grant admin privileges")
@@ -727,7 +737,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_update = keys_sub.add_parser("update", help="Update settings on an existing key")
     p_update.add_argument("--id", required=True, help="Key ID")
     p_update.add_argument("--name", help="New name")
-    p_update.add_argument("--device", help="New primary device ID")
+    p_update.add_argument(
+        "--device",
+        help="New primary source ID — a device, PRNG control, profile, or pool of cards",
+    )
     p_update.add_argument("--rate-limit", type=int, metavar="RPM")
     p_update.add_argument("--daily-bytes", type=int, metavar="BYTES")
     p_update.add_argument("--max-bytes", type=int, metavar="BYTES")

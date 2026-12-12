@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from qbert0g.config import ControlConfig
-from qbert0g.controls import PrngMarkovControl, load_markov_model
+from qbert0g.controls import Control, load_markov_model
 
 _SCRIPT = Path(__file__).parent.parent / "scripts" / "fit_markov.py"
 _spec = importlib.util.spec_from_file_location("fit_markov", _SCRIPT)
@@ -38,10 +38,10 @@ def _synthetic_dump(tmp_path: Path, n_bytes: int = 200_000) -> tuple[bytes, np.n
     initial, transition = _true_model()
     model_path = tmp_path / "true.npz"
     np.savez(model_path, initial=initial, transition=transition, meta="{}")
-    control = PrngMarkovControl(
+    control = Control(
         ControlConfig(id="gen", type="prng_markov", seed=SEED, model=str(model_path))
     )
-    return control.read(n_bytes), transition
+    return control.draw(int(SEED, 16), 0, n_bytes)[0], transition
 
 
 class TestFitRoundTrip:
@@ -76,10 +76,10 @@ class TestFitRoundTrip:
         assert len(meta["dump_sha256"]) == 1 and len(meta["dump_sha256"][0]) == 64
         assert len(sha256) == 64
         # The fitted model is directly servable by a prng_markov control.
-        control = PrngMarkovControl(
+        control = Control(
             ControlConfig(id="fit", type="prng_markov", seed=SEED, model=str(out))
         )
-        assert len(control.read(64)) == 64
+        assert len(control.draw(int(SEED, 16), 0, 64)[0]) == 64
 
     def test_fingerprints_agree_between_model_and_dump(self):
         # A full-support dump (realistic QRNG shape): the smoothing tail

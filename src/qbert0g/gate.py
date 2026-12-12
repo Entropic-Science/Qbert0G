@@ -19,14 +19,24 @@ from dataclasses import dataclass
 
 import grpc
 
-from .config import Config
+from .affinity import PinError
+from .baseline import Observation
+from .config import RAW_REFERENCES, Config
 from .database import Database
 from .profiles import (
     CONDITIONING_HEADER,
     ConditioningError,
     conditioning_from_metadata,
 )
-from .sources import ProvenanceWriteError, SourceRead, SourceRouter, SourceUnavailableError
+from .sources import (
+    NO_CONTEXT,
+    REQUEST_CLASSES,
+    DrawContext,
+    ProvenanceWriteError,
+    SourceRead,
+    SourceRouter,
+    SourceUnavailableError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +71,16 @@ class Measurement:
     #: request carried the conditioning header (the servicer echoes it in
     #: initial metadata); None for callers that sent nothing.
     conditioning_echo: str | None = None
+    #: How a control keyed the draw ("seed" | "reply" | "nonce"); "" when
+    #: a card or a profile served (a seed sent to either is ignored).
+    keying: str = ""
+    #: The raw draw's observation (statistic, both references) when a
+    #: tracked source served a RAW request; None otherwise. A conditioned
+    #: draw is observed too, but its statistic describes the raw bytes,
+    #: not the served ones, so it does not travel in the response.
+    observation: Observation | None = None
+    #: ``(applied, mean, se)`` when the request asked frozen or sliding.
+    reference: tuple[str, float, float] | None = None
 
 
 class RequestGate:
@@ -72,13 +92,19 @@ class RequestGate:
     accounting apply to SERVED bytes; raw input consumption of profiles
     is a provenance fact, not a limits fact.
 
-    Per-request conditioning (``hash_truncate``, selected in request
-    metadata — see profiles.py) is resolved HERE, in the same single
-    path: the gate reads the raw bytes the transform needs, applies it,
-    and records the parameters plus the raw block's sha256 in the one
-    provenance record. The per-request byte cap is then checked against
-    the RAW bytes read (it bounds what one request may pull off a
-    device); daily usage still counts served bytes.
+    A key bound to a pool (spec 6.2) is served one card per reply: the
+    request's ``reply_id`` keeps it on its card, ``device`` pins a card of
+    the pool (any other pin is ``INVALID_ARGUMENT``), and ``end_of_reply``
+    ends the binding. The provenance record names the pool and how the
+    card was chosen.
+
+    Per-request conditioning (``aes128``, selected in request metadata —
+    see profiles.py) is resolved HERE, in the same single path: the gate
+    reads the raw bytes the transform needs, applies it, and records the
+    parameters (the public key included) plus the sha256 of the raw block
+    and of the served bytes in the one provenance record. The per-request
+    byte cap is then checked against the RAW bytes read (it bounds what one
+    request may pull off a device); daily usage still counts served bytes.
     """
 
     def __init__(self, config: Config, db: Database, router: SourceRouter) -> None:
@@ -96,6 +122,7 @@ class RequestGate:
         sequence_id: int | None = None,
         requested_source_id: str | None = None,
         provenance_extras: dict | Callable[[SourceRead], Awaitable[dict]] | None = None,
+        draw: DrawContext | None = None,
     ) -> Measurement:
         """Validate the request end-to-end and read fresh bytes.
 
@@ -117,20 +144,16 @@ class RequestGate:
         measured bytes, and "exactly one provenance record per request"
         forbids a second write. The callable runs after the read and
         before the record is written.
+
+        *draw* is the request's per-token context (spec 2.3): it keys a
+        PRNG control and is recorded in the provenance record. Callers
+        that send none get the defaults (the nonce keying row).
         """
         config = self._config
+        draw = draw or NO_CONTEXT
 
         # ── auth ────────────────────────────────────────────────────────
-        metadata = dict(context.invocation_metadata())
-        api_key = metadata.get(config.auth.header, "")
-        if not api_key:
-            await context.abort(
-                grpc.StatusCode.UNAUTHENTICATED,
-                f"API key required (pass via metadata key {config.auth.header!r})",
-            )
-        key_info = await self._db.validate_api_key(api_key)
-        if not key_info:
-            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid API key")
+        metadata, key_info = await self._authenticate(context)
 
         # ── rate limit ──────────────────────────────────────────────────
         rate_limit = key_info.get("rate_limit")
@@ -140,6 +163,13 @@ class RequestGate:
             await context.abort(
                 grpc.StatusCode.RESOURCE_EXHAUSTED,
                 f"Rate limit exceeded. Limit: {rate_limit} requests per minute.",
+            )
+
+        if draw.request_class not in REQUEST_CLASSES:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"request_class must be one of {', '.join(REQUEST_CLASSES)} "
+                f"(empty means interactive), got {draw.request_class!r}",
             )
 
         # ── conditioning ────────────────────────────────────────────────
@@ -154,6 +184,23 @@ class RequestGate:
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "PurityService draws integrate raw blocks only — conditioning "
                 "applies to the byte path (EntropyService / QuantumRNG)",
+            )
+
+        # ── raw reference (spec 5.5) ────────────────────────────────────
+        if draw.reference and draw.reference not in RAW_REFERENCES:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"reference must be one of {', '.join(RAW_REFERENCES)} (empty means "
+                f"ideal), got {draw.reference!r}",
+            )
+        # ``ideal`` does nothing on the server: the engine compares with
+        # the fair byte, as before references existed.
+        referenced = draw.reference in ("frozen", "sliding")
+        if referenced and not conditioning.is_raw:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"reference {draw.reference!r} applies to raw draws only, and this "
+                f"request asked conditioning {conditioning.canonical()}",
             )
 
         # ── byte caps ───────────────────────────────────────────────────
@@ -217,13 +264,29 @@ class RequestGate:
         allowed_devices = (
             set(config.integration.sources) if protocol == "qr_purity" else None
         )
+        if referenced:
+            # The reference belongs to the source that serves the draw
+            # (R33): only a tracked source may serve it, and failover may
+            # only reach another tracked source.
+            if not self._router.tracks(primary_source):
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"reference {draw.reference!r} needs a source with a baseline window "
+                    f"(reference.sources); {primary_source!r} has none",
+                )
+            tracked = set(self._router.tracked_sources())
+            allowed_devices = tracked if allowed_devices is None else allowed_devices & tracked
         try:
             read = await self._router.read(
                 primary_source,
                 raw_bytes,
                 timeout=config.server.request_timeout,
                 allowed_devices=allowed_devices,
+                draw=draw,
             )
+        except PinError as exc:
+            # The request's ``device`` pin is not a card of the key's pool.
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
         except TimeoutError:
             await context.abort(
                 grpc.StatusCode.DEADLINE_EXCEEDED, "Request timed out waiting for device"
@@ -234,6 +297,16 @@ class RequestGate:
         except Exception as exc:
             logger.error("Source error: %s", exc)
             await context.abort(grpc.StatusCode.UNAVAILABLE, f"Source error: {exc}")
+
+        reference: tuple[str, float, float] | None = None
+        if referenced:
+            if read.observation is None:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"reference {draw.reference!r} needs a source with a baseline window "
+                    f"(reference.sources); {read.source_id!r} has none",
+                )
+            reference = read.observation.reference(draw.reference)
 
         timestamp_ns = read.timestamp_ns if self._config.freshness.emit_generation_timestamp else 0
 
@@ -251,7 +324,21 @@ class RequestGate:
         if not conditioning.is_raw:
             # Flat-merged like every other extra; absent on raw requests
             # so existing records keep their exact shape.
-            extras = {**(extras or {}), "conditioning": conditioning.provenance(read.data)}
+            extras = {
+                **(extras or {}),
+                "conditioning": conditioning.provenance(read.data, bytes(served)),
+            }
+        if reference is not None:
+            applied, ref_mean, ref_se = reference
+            extras = {
+                **(extras or {}),
+                "reference": {
+                    "asked": draw.reference,
+                    "applied": applied,
+                    "mean": ref_mean,
+                    "se": ref_se,
+                },
+            }
 
         try:
             self._router.record_provenance(
@@ -261,6 +348,7 @@ class RequestGate:
                 sequence_id=sequence_id,
                 api_key_id=key_info["id"],
                 extras=extras,
+                draw=draw,
             )
         except ProvenanceWriteError as exc:
             # provenance.strict: an unrecorded request must not be served.
@@ -274,4 +362,36 @@ class RequestGate:
             conditioning_echo=(
                 conditioning.canonical() if CONDITIONING_HEADER in metadata else None
             ),
+            keying=read.keying,
+            observation=read.observation if conditioning.is_raw else None,
+            reference=reference,
         )
+
+    async def end_of_reply(self, context: grpc.aio.ServicerContext, reply_id: str) -> bool:
+        """Accept an ``end_of_reply`` message: authenticated, no read, no record.
+
+        The message carries no bytes (``bytes_needed`` 0), so it touches
+        neither the limits nor the usage ledger. When the key is bound to
+        a pool, the reply's card binding ends, so the card counts one
+        active reply less (spec 6.2). Returns whether a binding ended.
+        """
+        _metadata, key_info = await self._authenticate(context)
+        released = self._router.release_reply(key_info["primary_device_id"], reply_id)
+        logger.debug("end_of_reply for %r (binding released: %s)", reply_id, released)
+        return released
+
+    async def _authenticate(
+        self, context: grpc.aio.ServicerContext
+    ) -> tuple[dict[str, str], dict]:
+        """``(metadata, key_info)`` of an authenticated call; aborts otherwise."""
+        metadata = dict(context.invocation_metadata())
+        api_key = metadata.get(self._config.auth.header, "")
+        if not api_key:
+            await context.abort(
+                grpc.StatusCode.UNAUTHENTICATED,
+                f"API key required (pass via metadata key {self._config.auth.header!r})",
+            )
+        key_info = await self._db.validate_api_key(api_key)
+        if not key_info:
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid API key")
+        return metadata, key_info

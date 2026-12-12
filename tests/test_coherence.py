@@ -231,3 +231,72 @@ class TestCoherenceMonitor:
         assert monitor._task is None
         assert task.cancelled()
         await monitor.stop()  # idempotent after cancel
+
+
+class TestMonitorAndDraws:
+    """R28: draws never starve the monitor and the monitor never starves a draw."""
+
+    async def test_queued_research_draws_do_not_starve_the_monitor(self, coherence_router):
+        config, router = coherence_router
+        monitor = CoherenceMonitor(config.coherence, router)
+        manager = router._devices
+        lock = manager.devices["mock-0"].lock
+        order: list[str] = []
+
+        async def research(tag: str) -> None:
+            await manager.read_waiting("mock-0", 64, rank=1)
+            order.append(tag)
+
+        async def evaluate() -> None:
+            await monitor.evaluate_once()
+            order.append("monitor")
+
+        await lock.acquire()
+        tasks = [asyncio.create_task(research(f"research-{n}")) for n in range(3)]
+        await asyncio.sleep(0)
+        tasks.append(asyncio.create_task(evaluate()))
+        await asyncio.sleep(0.01)
+        lock.release()
+        await asyncio.gather(*tasks)
+        assert order[0] == "monitor"  # rank 0 goes ahead of research queued earlier
+        assert order[1:] == ["research-0", "research-1", "research-2"]
+        assert monitor.latest is not None
+
+    async def test_a_running_monitor_starves_no_draw(self, coherence_router):
+        config, router = coherence_router
+        monitor = CoherenceMonitor(config.coherence, router)
+        manager = router._devices
+        monitor.start()
+        try:
+            for request_class in ("interactive", "research") * 10:
+                rank = 1 if request_class == "research" else 0
+                data, _ = await manager.read_waiting("mock-0", 64, rank=rank, timeout=1.0)
+                assert len(data) == 64
+                await asyncio.sleep(0.005)
+            assert monitor.latest is not None
+        finally:
+            await monitor.stop()
+
+    async def test_a_draw_queued_first_is_served_before_the_monitor(self, coherence_router):
+        config, router = coherence_router
+        monitor = CoherenceMonitor(config.coherence, router)
+        manager = router._devices
+        lock = manager.devices["mock-0"].lock
+        order: list[str] = []
+
+        async def draw() -> None:
+            await manager.read_waiting("mock-0", 64, rank=0)
+            order.append("draw")
+
+        async def evaluate() -> None:
+            await monitor.evaluate_once()
+            order.append("monitor")
+
+        await lock.acquire()
+        tasks = [asyncio.create_task(draw())]
+        await asyncio.sleep(0)
+        tasks.append(asyncio.create_task(evaluate()))
+        await asyncio.sleep(0.01)
+        lock.release()
+        await asyncio.gather(*tasks)
+        assert order == ["draw", "monitor"]  # one rank, first come first served
