@@ -15,6 +15,10 @@
 
 ### Changed
 
+- **A test no longer times a control against a card.**
+  `test_a_control_does_not_queue_behind_a_card` dropped its 0.2 s bound, which
+  a loaded machine broke; it still requires the control's answer to arrive
+  while the card is reading.
 - **The throughput check measures mixes of card and control replies.**
   `scripts/throughput_check.py` compared the cards with the control at the
   same concurrency, one after the other, at 80 bits discarded. A study keeps

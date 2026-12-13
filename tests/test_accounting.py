@@ -394,10 +394,10 @@ class TestStreamsDoNotWaitForEachOther:
         await _draw(address, control_key, seed=1, has_seed=True)  # warm
         card = asyncio.create_task(_draw(address, pool_key, reply_id="r", device="mock-0"))
         await asyncio.sleep(0.05)  # the card read is under way
-        started = time.perf_counter()
         response = await _draw(address, control_key, seed=1, has_seed=True, reply_id="c")
-        elapsed = time.perf_counter() - started
         assert response.device_id == "prng-a" and response.keying == "seed"
-        assert not card.done()  # the card is still reading
-        assert elapsed < 0.5 * self.READ_S
+        # The control was answered while the card still reads: had it queued
+        # behind the card, the card would be done by now. No wall-clock bound,
+        # which a loaded machine breaks (a new gRPC channel alone can take 0.2 s).
+        assert not card.done()
         assert (await card).device_id == "mock-0"
