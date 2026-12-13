@@ -39,6 +39,7 @@ from dataclasses import dataclass
 import grpc
 from grpc import aio
 
+from . import __version__
 from .accounting import Accounting
 from .baseline import BaselineTracker
 from .coherence import CoherenceMonitor
@@ -89,6 +90,11 @@ async def _echo_conditioning(context: grpc.aio.ServicerContext, m: Measurement) 
 #: ``EntropyResponse.api_level`` of this contract (spec 2.3); an older
 #: server leaves the field at 0.
 API_LEVEL = 2
+#: ``EntropyResponse.server_version``: this package's version, sent with
+#: every answer so that a client can record which server its bytes came
+#: from. ``api_level`` says what the server understands; this says which
+#: release it is.
+SERVER_VERSION = __version__
 
 
 def draw_context(request: entropy_service_pb2.EntropyRequest) -> DrawContext:
@@ -196,7 +202,9 @@ class EntropyServicer(entropy_service_pb2_grpc.EntropyServiceServicer):
             # No read and no error: the message only ends the reply.
             await self._gate.end_of_reply(context, request.reply_id)
             return entropy_service_pb2.EntropyResponse(
-                sequence_id=request.sequence_id, api_level=API_LEVEL
+                sequence_id=request.sequence_id,
+                api_level=API_LEVEL,
+                server_version=SERVER_VERSION,
             )
         m = await self._gate.measure(
             context,
@@ -214,6 +222,7 @@ class EntropyServicer(entropy_service_pb2_grpc.EntropyServiceServicer):
             device_id=m.device_id,
             api_level=API_LEVEL,
             keying=m.keying,
+            server_version=SERVER_VERSION,
             **reference_fields(m),
         )
 

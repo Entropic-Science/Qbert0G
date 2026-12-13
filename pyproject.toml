@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qbert0g"
-version = "1.0.0"
+version = "1.1.0"
 description = "gRPC service streaming freshly measured quantum noise from Crypta Labs QRNG devices"
 readme = "README.md"
 license = { text = "Apache-2.0" }

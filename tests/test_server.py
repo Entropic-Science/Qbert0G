@@ -11,6 +11,7 @@ import grpc
 import pytest
 from conftest import ADMIN_KEY
 
+import qbert0g
 from qbert0g.proto import (
     entropy_service_pb2,
     entropy_service_pb2_grpc,
@@ -276,6 +277,7 @@ class TestDrawContextFields:
             "ref_window_draws": 15,
             "ref_window_fill": 16,
             "ref_window_bytes": 17,
+            "server_version": 18,
         }
 
     async def test_card_reply_reports_api_level_2_and_no_keying(self, server, address):
@@ -294,6 +296,7 @@ class TestDrawContextFields:
             )
         assert len(response.data) == 16 and response.sequence_id == 3
         assert response.api_level == 2
+        assert response.server_version == qbert0g.__version__ != ""
         assert response.keying == "" and response.ref_applied == ""
         record = _last_record(server)
         assert (record["reply_id"], record["token_index"], record["request_class"]) == (
@@ -385,6 +388,8 @@ class TestDrawContextServed:
             streamed.append(await call.read())
             await call.done_writing()
         assert unary.data == b"" and unary.sequence_id == 8 and unary.api_level == 2
+        # Every answer names the server, the empty ones too.
+        assert {r.server_version for r in (unary, *streamed)} == {qbert0g.__version__}
         assert [len(r.data) for r in streamed] == [16, 0, 16]  # the stream lives on
         assert [r.sequence_id for r in streamed] == [1, 2, 3]
         usage = server.accounting.usage_today(key["id"])

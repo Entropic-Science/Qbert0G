@@ -22,9 +22,10 @@ from qbert0g.devices import DeviceManager, MockDevice
 from qbert0g.fingerprint import load_fingerprint
 from qbert0g.sources import SourceRouter
 
-#: The engine's ideal byte (qr-sampler zscore_mean): mean 127.5, sd 255/sqrt(12).
+#: The engine's ideal byte (qr-sampler zscore_mean): the mean and the standard
+#: deviation of one uniform byte.
 IDEAL_MEAN = 127.5
-IDEAL_STD = 255 / math.sqrt(12)
+IDEAL_STD = math.sqrt((256**2 - 1) / 12)
 
 
 def _phi(z: float) -> float:

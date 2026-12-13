@@ -2,7 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- **Every answer names the server's version.** `EntropyResponse` has a new
+  field 18, `server_version`, set to this package's version on every answer of
+  `GetEntropy` and `StreamEntropy`, the empty answer to `end_of_reply`
+  included. `api_level` says what the server understands; the version says
+  which release served the bytes. qr-sampler keeps it and its health route
+  reports it, so the evals harness can store, with a run, which entropy server
+  the run drew from. An older client ignores the field. The package version is
+  now 1.1.0 so that this release can be told from the one before it.
+
 ### Changed
+
+- **The ideal byte in `scripts/characterise.py` is one uniform byte.** `u`
+  under AES in a characterisation report is computed with the constants the
+  engine samples with. qr-sampler corrected its standard deviation from
+  `255/sqrt(12)` = 73.612 to `sqrt((256^2 - 1)/12)` = 73.900, and the script
+  follows (`IDEAL_STD`). A report made before this has a `u` under AES whose
+  `z` is 0.39% too wide. `tests/test_qr_sampler_seam.py` now compares the two
+  constants.
 
 - **A request no longer waits for the database.** Every request used to pay
   two synchronous SQLite commits on the daemon's one connection (the time the

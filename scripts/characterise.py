@@ -73,9 +73,13 @@ DRAW_SIZES = (STANDARD_DRAW, STANDARD_RAW)
 #: at least this many draws; below it the model value serves ``sd(n)``.
 MIN_DRAW_SD_BLOCKS = 30
 
-#: The ideal byte the engine compares with (spec 5.3, ideal).
+#: The ideal byte the engine compares with (spec 5.3, ideal): the mean and the
+#: standard deviation of one uniform byte, qr-sampler's ``UNIFORM_BYTE_STD``.
+#: Until December 2026 the engine used 255 / sqrt(12) = 73.612 and so did this
+#: script; a report made before then has a ``u`` under AES that is 0.39% too
+#: wide in ``z``.
 IDEAL_MEAN = 127.5
-IDEAL_STD = 255.0 / math.sqrt(12.0)
+IDEAL_STD = math.sqrt((256**2 - 1) / 12)
 
 #: Min-entropy: confidence of the upper bounds on probabilities (99%).
 MIN_ENTROPY_ALPHA = 0.01

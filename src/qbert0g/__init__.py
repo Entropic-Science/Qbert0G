@@ -13,4 +13,4 @@ database or device is opened. Everything is wired explicitly in
 :mod:`qbert0g.server` from a :class:`qbert0g.config.Config`.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

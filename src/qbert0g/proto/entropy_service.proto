@@ -21,7 +21,9 @@ service EntropyService {
 
 // Fields 3-10 of the request and 5-17 of the response are the draw
 // context of contract api_level 2. Everything that varies per token
-// travels here, so one stream serves every reply. proto3 additions: an
+// travels here, so one stream serves every reply. Field 18 of the
+// response names the server's version, so a client can record what it
+// drew from. proto3 additions: an
 // older peer ignores them. Conditioning stays in request metadata
 // (qr-conditioning, qr-conditioning-key, qr-conditioning-discard-bits),
 // because it is fixed for a stream.
@@ -57,4 +59,5 @@ message EntropyResponse {
   uint32 ref_window_draws        = 15;  // the configured W
   uint32 ref_window_fill         = 16;  // draws in the window for this draw
   uint64 ref_window_bytes        = 17;
+  string server_version          = 18;  // the server's package version, e.g. "1.1.0"; "" from an older server
 }

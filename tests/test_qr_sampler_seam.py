@@ -17,6 +17,12 @@ Skipped when qr-sampler is not installed (it lives in a sibling repo:
   ``SeededPrngSource`` with conditioning off, acceptance 15a), the
   reference fields, a card pin, ``end_of_reply``, and an old client's
   ``hash_truncate`` request refused and turned into a labelled fallback.
+- The version handshake: every answer names this server's version
+  (``EntropyResponse.server_version``, field 18), the client keeps it
+  beside ``api_level``, and the engine's status file, which its health
+  route serves, publishes both once the server has answered.
+- The engine's ideal byte: qr-sampler's default standard deviation is the
+  one the characterisation script and the instrument check use here.
 
 The source is sync and runs its own background gRPC loop; the Qbert
 server runs on the test's event loop — so every blocking source call is
@@ -34,6 +40,8 @@ qr_sampler = pytest.importorskip("qr_sampler")
 from conftest import ADMIN_KEY  # noqa: E402
 from qr_sampler.contract import QRSamplerConfig  # noqa: E402
 from qr_sampler.entropy.qgrpc.source import QuantumGrpcSource  # noqa: E402
+
+import qbert0g  # noqa: E402
 
 
 def _source(address: str, **overrides) -> QuantumGrpcSource:
@@ -359,6 +367,7 @@ class TestDrawContextSeam:
             await _call(source.close)
         assert len(data) == 4800
         assert meta.api_level == 2
+        assert meta.server_version == qbert0g.__version__
 
     async def test_seed_is_keyed_by_seed_and_equals_the_in_engine_source(self, tmp_path):
         """Acceptance 15a: with conditioning off, a seeded control served by Qbert0G
@@ -505,6 +514,7 @@ class TestDrawContextSeam:
             assert meta.device_id in ("dragonfly-0", "dragonfly-1")
             assert affinity.binding("r-eor") is not None
             assert source.server_api_level == 2
+            assert source.server_version == qbert0g.__version__
             records_before = len(Path(srv.config.provenance.path).read_text().splitlines())
 
             assert await _call(source.release_reply, ctx) is True
@@ -551,3 +561,72 @@ class TestDrawContextSeam:
             assert wrapped.last_source_used == "system"
         finally:
             await _call(wrapped.close)
+
+
+class TestVersionHandshake:
+    """What the evals harness records at readiness: who served the bytes."""
+
+    @pytest.mark.parametrize("mode", ["unary", "bidi_streaming"])
+    async def test_every_answer_names_the_server(self, address, mode):
+        source = _source(address, grpc_mode=mode)
+        try:
+            assert (source.server_api_level, source.server_version) == (0, "")  # not heard yet
+            _, meta = await _call(source.get_bytes, 64, _draw_context(reply_id="r-v"))
+            assert (meta.api_level, meta.server_version) == (2, qbert0g.__version__)
+            assert (source.server_api_level, source.server_version) == (2, qbert0g.__version__)
+        finally:
+            await _call(source.close)
+
+    async def test_the_engines_health_route_reports_this_server(
+        self, address, tmp_path, monkeypatch
+    ):
+        """The path the version takes in production: Qbert0G answers, the
+        default lane's wrapper publishes the status file, the health route of
+        the engine reads it."""
+        from qr_sampler.engines.vllm.health import build_entropy_health_payload
+        from qr_sampler.entropy.fallback import FallbackEntropySource
+        from qr_sampler.entropy.system import SystemEntropySource
+        from qr_sampler.logging.token_log import TOKEN_LOG_VERSION
+
+        monkeypatch.setenv("QR_ENTROPY_STATUS_FILE", str(tmp_path / "status.json"))
+        monkeypatch.setenv("QR_SAMPLER_PERF_FILE", "")
+        monkeypatch.setenv("QR_SAMPLER_FREEZE_FILE", "")
+        lane = FallbackEntropySource(_source(address), SystemEntropySource())
+        try:
+            lane.enable_status_publishing()
+            before = build_entropy_health_payload()
+            assert before["entropy_server"] is None  # the server has not answered yet
+            assert before["sampler_version"] == qr_sampler.__version__
+            assert before["token_log_version"] == TOKEN_LOG_VERSION
+
+            data, meta = await _call(lane.get_bytes, 4800, _draw_context(reply_id="r-h"))
+            assert len(data) == 4800 and meta.server_version == qbert0g.__version__
+            after = build_entropy_health_payload()
+            assert after["entropy_server"] == {"api_level": 2, "version": qbert0g.__version__}
+            assert after["rpc_ok"] is True and after["fallback_count"] == 0
+        finally:
+            await _call(lane.close)
+
+
+class TestIdealByte:
+    def test_the_engine_and_the_characterisation_agree_on_the_ideal_byte(self):
+        """``u`` under AES in a characterisation report is computed here with
+        the constants the engine samples with. They are one uniform byte's."""
+        import importlib.util
+        import math
+
+        from qr_sampler.config.model import UNIFORM_BYTE_MEAN, UNIFORM_BYTE_STD
+
+        script = Path(__file__).resolve().parent.parent / "scripts" / "characterise.py"
+        spec = importlib.util.spec_from_file_location("characterise_for_seam", script)
+        characterise = importlib.util.module_from_spec(spec)
+        import sys
+
+        sys.modules[spec.name] = characterise
+        try:
+            spec.loader.exec_module(characterise)
+        finally:
+            sys.modules.pop(spec.name, None)
+        assert QRSamplerConfig().population_std == UNIFORM_BYTE_STD == characterise.IDEAL_STD
+        assert QRSamplerConfig().population_mean == UNIFORM_BYTE_MEAN == characterise.IDEAL_MEAN
+        assert math.sqrt((256**2 - 1) / 12) == UNIFORM_BYTE_STD
