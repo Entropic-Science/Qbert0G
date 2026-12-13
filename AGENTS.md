@@ -274,8 +274,8 @@ Load-bearing details:
   `sys.modules` before `exec_module`, or a `@dataclass` in it fails to build.
   A script must do nothing on import, and nothing a test runs may need the
   box: `record_dump.record` and the `throughput_check` measuring functions
-  take their reader and their "generate at concurrency c" callables as
-  arguments, so tests pass fakes.
+  take their "read once" and "send one reply" callables as arguments, so
+  tests pass fakes.
 
 - Generated `*_pb2*.py` files are committed and excluded from ruff; never
   hand-edit them.

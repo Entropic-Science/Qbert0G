@@ -15,6 +15,23 @@
 
 ### Changed
 
+- **The throughput check measures mixes of card and control replies.**
+  `scripts/throughput_check.py` compared the cards with the control at the
+  same concurrency, one after the other, at 80 bits discarded. A study keeps
+  at most as many card replies in flight as there are cards, beside any number
+  of control replies, so the tool now has two commands. `reads` gives the
+  latency of one draw by draw size (each card alone, all cards at once, the
+  control; paced or as fast as answered). `streams` runs mixes written `q+c`
+  (`2+3`: two card replies beside three on the control; `0+4`: the control
+  alone) through the engine with the request a study sends, and reads the
+  engine's token logs: a cell passes when no token fell back, every card reply
+  stayed on one card, no two card replies at once shared a card, and the card
+  streams kept the control streams' tokens per second within the margin. The
+  discard is an argument (`--discard-bits`). The record
+  `throughput_<UTC>.json` is replaced by `throughput_reads_<UTC>.json` and
+  `throughput_streams_<UTC>.json`; `compare_concurrency`,
+  `largest_passing_draw` and `draw_size_grid` are gone.
+
 - **The ideal byte in `scripts/characterise.py` is one uniform byte.** `u`
   under AES in a characterisation report is computed with the constants the
   engine samples with. qr-sampler corrected its standard deviation from

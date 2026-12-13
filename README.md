@@ -200,7 +200,7 @@ in [`docs/INSTRUMENT.md`](docs/INSTRUMENT.md). The tools, all run on the box:
 | `scripts/characterise.py` | from a manifest: the version 2 fingerprint and `report.md` / `report.json` (histogram, correlations, min-entropy, the draw statistic at 4,800 and 12,800 bytes, uniformity of `u` under AES / frozen / sliding, Allan deviation, the recommended window, when a frozen baseline is stale, identity) |
 | `scripts/fit_fingerprint.py` | thin entry point: `--manifest` runs `characterise.py`; plain dumps still give a version 1 fingerprint |
 | `scripts/instrument_check.py` | the instrument's positive control: a known bend, predicted against observed shift under frozen and sliding |
-| `scripts/throughput_check.py` | do the cards limit the engine? cards against the uniform PRNG control at rising concurrency, and the largest draw size that passes; writes `throughput_<UTC>.json` |
+| `scripts/throughput_check.py` | how many bytes can stand behind a token? `reads`: the latency of one draw per card, on all cards at once and on the control, by draw size. `streams`: mixes of card replies beside control replies through the engine (`2+3`), with tokens per second, fallback tokens and the card of every reply, and the largest draw size that passes for each mix; writes `throughput_reads_<UTC>.json` and `throughput_streams_<UTC>.json` |
 
 Serving rules: `device_id` in responses carries the **profile id**; byte
 caps/rate limits count **served** bytes (raw input consumption is a

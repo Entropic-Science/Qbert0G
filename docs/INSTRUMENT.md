@@ -281,13 +281,43 @@ from its prediction than `0.001 + 0.01 * |bend|` standard errors.
 
 ## Before a study: the throughput check
 
-`scripts/throughput_check.py` answers whether the cards limit the engine at
-the standard conditioning and draw size (R42-R45). It measures the latency
-and bytes per second of standard reads per card and for the pool, then
-generates the same requests through the engine at rising concurrency with the
-cards and with the uniform PRNG control over the same route. The cards pass at
-a concurrency when their tokens per second stay within 5% of the control's. At
-the study's concurrency it repeats the comparison over draw sizes that are
-whole numbers of blocks and names the largest that passes. It writes
-`throughput_<UTC>.json` and notes any other traffic on the engine. The
-registered draw size of a study is one that passed.
+`scripts/throughput_check.py` answers how many bytes can stand behind a token
+without the cards slowing generation or one token falling back (R42-R45). It
+has two commands. Both take the conditioning a study registers
+(`--discard-bits`, `--key`) and draw sizes that are whole numbers of blocks.
+
+`reads` draws directly from the daemon: for each draw size, raw and
+conditioned, one reader on each card alone, one on every card at once, and
+one on the uniform PRNG control. It reports the latency of a draw (median,
+95th and 99th percentile, largest) and the bytes per second. A reader is
+paced at a token rate (`--rate`, 15 per second by default) or sends as fast
+as it is answered (`--rate 0`). The keys come from the environment
+(`QBERT0G_API_KEY` for the cards' pool, `QBERT0G_CONTROL_KEY` for the
+control).
+
+`streams` generates through the engine. A study keeps a few replies in flight
+at once, some on the cards and the others on the control, which is served
+over the same route and reads no card. Such a mix is written `q+c`: `2+3` is
+two card replies beside three control replies, `0+4` the control alone, which
+gives the engine's own curve. Every stream sends one reply after the other
+with the request a study sends (a streamed chat completion with the token
+log), for the length of a cell (`--seconds`, and `--min-card-tokens` to keep
+a cell open until every card stream has that many tokens). From the engine's
+token logs (`--token-log-dir`) the tool reads the fallback tokens, the time
+between tokens and the card that served each card reply. A cell passes when:
+
+- no request failed and every token log was read,
+- no token fell back,
+- every card reply was served by one card, and no two card replies that
+  overlapped in time were served by the same card,
+- the card streams kept the control streams' tokens per second within 5%
+  (`--margin`).
+
+For each mix the largest draw size that passed is named. `--window-s` also
+reports a cell in windows of time, for a long run at one point.
+
+The records are `throughput_reads_<UTC>.json` and
+`throughput_streams_<UTC>.json` (with one line per reply in
+`throughput_streams_<UTC>.replies.jsonl`); both note any other traffic on the
+engine. The registered draw size of a study is one that passed at the mix the
+study runs.
