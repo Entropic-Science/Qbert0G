@@ -291,7 +291,10 @@ conditioned, one reader on each card alone, one on every card at once, and
 one on the uniform PRNG control. It reports the latency of a draw (median,
 95th and 99th percentile, largest) and the bytes per second. A reader is
 paced at a token rate (`--rate`, 15 per second by default) or sends as fast
-as it is answered (`--rate 0`). The keys come from the environment
+as it is answered (`--rate 0`). `--readers-per-card 2 3 4` adds layouts with
+that many readers on every card at once, for a study whose quantum replies
+share a card: draws on one card are served one behind the other, so a draw
+then also waits for the others. The keys come from the environment
 (`QBERT0G_API_KEY` for the cards' pool, `QBERT0G_CONTROL_KEY` for the
 control).
 
@@ -308,8 +311,9 @@ between tokens and the card that served each card reply. A cell passes when:
 
 - no request failed and every token log was read,
 - no token fell back,
-- every card reply was served by one card, and no two card replies that
-  overlapped in time were served by the same card,
+- every card reply was served by one card, and no card held more than its
+  even share of the card replies at once (one each when the mix has no more
+  card replies than there are cards; two each for `4+4` on two cards),
 - the card streams kept the control streams' tokens per second within 5%
   (`--margin`),
 - its streams kept, within the same margin, the tokens per second of the same

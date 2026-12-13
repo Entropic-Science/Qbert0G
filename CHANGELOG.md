@@ -21,11 +21,13 @@
   at most as many card replies in flight as there are cards, beside any number
   of control replies, so the tool now has two commands. `reads` gives the
   latency of one draw by draw size (each card alone, all cards at once, the
-  control; paced or as fast as answered). `streams` runs mixes written `q+c`
+  control; with `--readers-per-card` several readers on every card; paced or as
+  fast as answered). `streams` runs mixes written `q+c`
   (`2+3`: two card replies beside three on the control; `0+4`: the control
   alone) through the engine with the request a study sends, and reads the
   engine's token logs: a cell passes when no token fell back, every card reply
-  stayed on one card, no two card replies at once shared a card, the card
+  stayed on one card, no card held more than its even share of the card
+  replies at once (so several replies may share a card: `4+4` on two cards), the card
   streams kept the control streams' tokens per second within the margin, and
   all streams kept those of the same mix at the smallest draw size. Only the
   last comparison finds a draw that is too large: the engine waits for the

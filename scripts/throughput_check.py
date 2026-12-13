@@ -27,8 +27,9 @@ Two commands, one record each:
     tokens per second of a stream and of all streams, and from the engine's
     token logs the fallback tokens, the time between tokens, and which card
     served each card reply. A cell is sound when nothing failed, no token
-    fell back, every card reply stayed on one card, no two card replies that
-    overlapped in time shared a card, and the card streams kept the control
+    fell back, every card reply stayed on one card, no card held more than
+    its even share of the card replies at once (one each when there are no
+    more card replies than cards), and the card streams kept the control
     streams' tokens per second within the margin (default 5%). It passes
     when it is sound and its streams kept, within the margin, the tokens per
     second of the same mix at the smallest draw size of the run. The second
@@ -222,11 +223,22 @@ def read_layout(
     return {name: results[name] for name in readers}
 
 
-def read_layouts(cards: Sequence[str], control: bool) -> list[tuple[str, list[str]]]:
-    """``(layout, readers)``: each card alone, every card at once, the control alone."""
+def read_layouts(
+    cards: Sequence[str], control: bool, readers_per_card: Sequence[int] = (1,)
+) -> list[tuple[str, list[str]]]:
+    """``(layout, readers)``: each card alone, every card at once, the control alone.
+
+    For every number above 1 in *readers_per_card* there is one more layout
+    with that many readers on every card at once (``card#2`` is a card's
+    second reader): several replies of a study that share a card.
+    """
     layouts = [(card, [card]) for card in cards]
     if len(cards) > 1:
         layouts.append(("all cards", list(cards)))
+    for k in readers_per_card:
+        if k > 1:
+            names = [card if i == 0 else f"{card}#{i + 1}" for card in cards for i in range(k)]
+            layouts.append((f"all cards x{k}", names))
     if control:
         layouts.append((CONTROL, [CONTROL]))
     return layouts
@@ -242,21 +254,23 @@ def measure_reads(
     rate_hz: float,
     discard_bits: int,
     budget_ms: float | None = None,
+    readers_per_card: Sequence[int] = (1,),
     on_row: Callable[[dict], None] = lambda _row: None,
 ) -> list[dict[str, object]]:
     """One row per draw size, mode and layout.
 
     ``open_read(reader, draw_bytes, conditioned)`` gives the reader's
-    :data:`Read`. The control is read conditioned only: no study reads it raw.
+    :data:`Read`; a card's further readers (``card#2``) are opened by the
+    card's name. The control is read conditioned only: no study reads it raw.
     ``fits_budget`` says whether the slowest reader's 99th percentile is
     within *budget_ms*.
     """
     rows: list[dict[str, object]] = []
     for n in sizes:
         for conditioned in (False, True):
-            for layout, names in read_layouts(cards, control and conditioned):
+            for layout, names in read_layouts(cards, control and conditioned, readers_per_card):
                 figures = read_layout(
-                    {name: open_read(name, n, conditioned) for name in names},
+                    {name: open_read(name.split("#")[0], n, conditioned) for name in names},
                     count,
                     rate_hz=rate_hz,
                 )
@@ -484,28 +498,33 @@ def run_cell(
     return replies, start
 
 
-def card_conflicts(replies: Sequence[Reply]) -> list[tuple[str, str, str]]:
-    """Pairs of card replies of two streams that drew from one card at the same time.
+def card_peaks(replies: Sequence[Reply]) -> dict[str, int]:
+    """Per card, the most card replies it served at the same time.
 
-    ``(request id, request id, card)``. Two replies overlap when the spans
-    between their first and last token do; the stamps are the engine's own
-    monotonic clock.
+    A reply is on a card from its first token to its last; the stamps are the
+    engine's own monotonic clock. A reply that ends at the instant another
+    starts does not overlap it.
     """
-    spans = sorted(
-        (r.first_ns, r.last_ns, r.stream, r.request_id, device)
-        for r in replies
-        if r.source == CARDS and r.rows
-        for device in r.devices
-        if device
-    )
-    conflicts = []
-    for i, (_, last, stream, rid, device) in enumerate(spans):
-        for first2, _, stream2, rid2, device2 in spans[i + 1 :]:
-            if first2 >= last:
-                break
-            if device2 == device and stream2 != stream:
-                conflicts.append((rid, rid2, device))
-    return conflicts
+    events: dict[str, list[tuple[int, int]]] = {}
+    for r in replies:
+        if r.source != CARDS or not r.rows:
+            continue
+        for device in r.devices:
+            if device:
+                events.setdefault(device, []).extend([(r.first_ns, 1), (r.last_ns, -1)])
+    peaks = {}
+    for device, changes in events.items():
+        level = peak = 0
+        for _, change in sorted(changes):  # at one instant an end sorts before a start
+            level += change
+            peak = max(peak, level)
+        peaks[device] = peak
+    return dict(sorted(peaks.items()))
+
+
+def card_share(mix: Mix, cards: Sequence[str]) -> int:
+    """The most replies a card should hold at once when the mix is spread evenly."""
+    return -(-mix.cards // max(1, len(cards)))
 
 
 def off_card(reply: Reply, cards: Sequence[str]) -> bool:
@@ -591,13 +610,13 @@ def summarise_cell(
     card_rate = figures.get(CARDS, {}).get("tokens_per_s_per_stream")
     control_rate = figures.get(CONTROL, {}).get("tokens_per_s_per_stream")
     ratio = card_rate / control_rate if card_rate is not None and control_rate else None
-    conflicts = card_conflicts(replies)
+    peaks, share = card_peaks(replies), card_share(mix, cards)
     problems = {
         "errors": sum(1 for r in replies if r.error),
         "logs_not_read": sum(1 for r in replies if not r.error and r.rows is None),
         "fallback_tokens": sum(r.fallback for r in replies),
         "replies_off_one_card": sum(1 for r in replies if r.rows and off_card(r, cards)),
-        "card_conflicts": len(conflicts),
+        "cards_over_their_share": sum(1 for peak in peaks.values() if peak > share),
         "wrong_draw_size": sum(1 for r in replies if r.rows and r.draw_sizes != [draw_bytes]),
     }
     total = sum(f["tokens_per_s_total"] for f in figures.values())
@@ -611,7 +630,7 @@ def summarise_cell(
         "tokens_per_s_per_stream": total / (mix.cards + mix.control),
         "cards_over_control": ratio,
         "problems": problems,
-        "conflicts": conflicts[:20],
+        "card_replies_at_once": {"share": share, "most": peaks},
         "error_examples": sorted({r.error for r in replies if r.error})[:5],
         "sound": sound,
         "passed": sound,
@@ -981,6 +1000,7 @@ def run_reads(args: argparse.Namespace) -> Path:
         rate_hz=args.rate,
         discard_bits=args.discard_bits,
         budget_ms=args.budget_ms,
+        readers_per_card=args.readers_per_card,
         on_row=on_row,
     )
     print(f"record: {path}")
@@ -1097,6 +1117,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="mark the rows whose slowest 99th percentile is within this",
+    )
+    reads.add_argument(
+        "--readers-per-card",
+        type=int,
+        nargs="+",
+        default=[1],
+        help="also read with this many readers on every card at once (for example 2 3 4)",
     )
     reads.add_argument("--engine", default="", help="the engine's base URL, to note its traffic")
     reads.set_defaults(run=run_reads)

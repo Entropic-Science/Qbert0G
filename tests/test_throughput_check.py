@@ -183,6 +183,33 @@ def test_layouts_each_card_alone_then_all_then_the_control():
         (tc.CONTROL, [tc.CONTROL]),
     ]
     assert tc.read_layouts([CARD_0], control=False) == [(CARD_0, [CARD_0])]
+    shared = tc.read_layouts([CARD_0, CARD_1], control=False, readers_per_card=(1, 2, 3))
+    assert shared[3] == ("all cards x2", [CARD_0, f"{CARD_0}#2", CARD_1, f"{CARD_1}#2"])
+    assert shared[4][0] == "all cards x3" and len(shared[4][1]) == 6
+
+
+def test_a_cards_further_readers_are_opened_by_the_cards_name():
+    opened = []
+
+    def open_read(name, n, conditioned):
+        opened.append(name)
+        return lambda i: (n, name)
+
+    rows = tc.measure_reads(
+        open_read,
+        [CARD_0, CARD_1],
+        [4_800],
+        control=False,
+        count=3,
+        rate_hz=0.0,
+        discard_bits=88,
+        readers_per_card=(1, 2),
+    )
+    assert set(opened) == {CARD_0, CARD_1}
+    shared = [r for r in rows if r["layout"] == "all cards x2"]
+    assert len(shared) == 2  # raw and conditioned
+    assert set(shared[0]["readers"]) == {CARD_0, f"{CARD_0}#2", CARD_1, f"{CARD_1}#2"}
+    assert shared[0]["readers"][f"{CARD_1}#2"]["served_by"] == {CARD_1: 3}
 
 
 def test_measure_reads_rows():
@@ -349,18 +376,40 @@ def test_one_fallback_token_fails_a_cell_even_in_a_reply_that_is_not_counted():
 def test_two_card_replies_at_once_on_one_card_fail():
     replies = cell_of("2+1", device=CARD_0)  # both card streams were given the first card
     cell = summary(replies, "2+1")
-    assert not cell["passed"] and cell["problems"]["card_conflicts"] == 3
-    assert cell["conflicts"][0][2] == CARD_0
+    assert not cell["passed"] and cell["problems"]["cards_over_their_share"] == 1
+    assert cell["card_replies_at_once"] == {"share": 1, "most": {CARD_0: 2}}
     assert cell["problems"]["replies_off_one_card"] == 0
 
 
-def test_one_card_after_the_other_is_no_conflict():
+def test_several_card_replies_share_a_card_evenly():
+    def cell(devices: list[str]) -> dict:
+        mix = Mix.parse(f"{len(devices)}+{len(devices)}")
+        replies = [
+            reply(s.index, s.source, start=k * 10.0, device=None if s.source == tc.CONTROL else d)
+            for s, d in zip(mix.streams(), devices + devices, strict=True)
+            for k in range(3)
+        ]
+        return tc.summarise_cell(replies, mix, 4_800, 0.0)
+
+    even = cell([CARD_0, CARD_1, CARD_0, CARD_1])
+    assert even["passed"] and even["card_replies_at_once"]["share"] == 2
+    assert even["card_replies_at_once"]["most"] == {CARD_0: 2, CARD_1: 2}
+    lopsided = cell([CARD_0, CARD_0, CARD_0, CARD_1])
+    assert not lopsided["passed"] and lopsided["problems"]["cards_over_their_share"] == 1
+    assert lopsided["card_replies_at_once"]["most"] == {CARD_0: 3, CARD_1: 1}
+    six = cell([CARD_0, CARD_1] * 3)
+    assert six["passed"] and six["card_replies_at_once"]["share"] == 3
+
+
+def test_one_card_after_the_other_is_one_reply_at_a_time():
     a = reply(0, tc.CARDS, start=0.0, device=CARD_0)
     b = reply(1, tc.CARDS, start=10.5, device=CARD_0)  # starts after the first one ended
     c = reply(0, tc.CARDS, start=10.5, device=CARD_1)
-    assert tc.card_conflicts([a, b, c]) == []
+    assert tc.card_peaks([a, b, c]) == {CARD_0: 1, CARD_1: 1}
+    touching = reply(1, tc.CARDS, start=10.0, device=CARD_0)  # starts as the first one ends
+    assert tc.card_peaks([a, touching]) == {CARD_0: 1}
     overlapping = reply(1, tc.CARDS, start=9.0, device=CARD_0)
-    assert tc.card_conflicts([a, overlapping]) == [(a.request_id, overlapping.request_id, CARD_0)]
+    assert tc.card_peaks([a, overlapping]) == {CARD_0: 2}
 
 
 def test_a_reply_that_changed_card_or_left_the_cards_fails():
