@@ -384,6 +384,41 @@ def test_a_cell_without_token_logs_or_with_another_draw_size_fails():
     assert summary(other, "1+1")["problems"]["wrong_draw_size"] == 1
 
 
+def test_a_draw_that_slows_every_stream_alike_fails_against_the_smallest_draw():
+    # The engine samples a batch in one step: beside a slow card draw the control
+    # streams wait too, so the cards keep up with the control at every draw size.
+    def cell(draw_bytes: int, tokens: int) -> dict:
+        replies = [
+            reply(s.index, s.source, start=k * 10.0, tokens=tokens, draw_bytes=draw_bytes)
+            for s in Mix.parse("2+2").streams()
+            for k in range(3)
+        ]
+        return tc.summarise_cell(replies, Mix.parse("2+2"), draw_bytes, 0.0)
+
+    cells = [cell(76_800, 465), cell(4_800, 500), cell(38_400, 480)]
+    assert all(c["passed"] and c["cards_over_control"] == pytest.approx(1.0) for c in cells)
+    tc.compare_with_smallest_draw(cells)
+    slow, smallest, kept_up = cells
+    assert {c["smallest_draw_bytes"] for c in cells} == {4_800}
+    assert smallest["over_smallest_draw"] == pytest.approx(1.0) and smallest["passed"]
+    assert kept_up["over_smallest_draw"] == pytest.approx(0.96) and kept_up["passed"]
+    assert slow["over_smallest_draw"] == pytest.approx(0.93) and not slow["passed"]
+    assert slow["sound"]  # nothing was wrong with the cell itself
+    assert tc.largest_passing(cells) == {"2+2": 38_400}
+    tc.compare_with_smallest_draw(cells, margin=0.03)  # judged again, from the same cells
+    assert tc.largest_passing(cells) == {"2+2": 4_800}
+    assert "over 4800 bytes 0.930" in tc.cell_line(slow) and "FAIL" in tc.cell_line(slow)
+
+
+def test_a_cell_that_is_not_sound_fails_whatever_its_speed():
+    replies = cell_of("2+1")
+    replies[0].fallback = 1
+    cells = [summary(replies, "2+1"), summary(cell_of("0+3"), "0+3")]
+    tc.compare_with_smallest_draw(cells)
+    assert cells[0]["over_smallest_draw"] == pytest.approx(1.0) and not cells[0]["passed"]
+    assert cells[1]["passed"]  # each mix is held against its own smallest draw
+
+
 def test_largest_passing_draw_per_mix():
     cells = [
         {"mix": "2+3", "draw_bytes": 4_800, "passed": True},
@@ -596,6 +631,8 @@ def test_streams_command_writes_the_record_and_the_replies(engine, tmp_path, cap
     assert set(record["largest_passing_draw"]) == {"1+1", "0+2"}
     assert record["largest_passing_draw"]["0+2"] == 9_600
     assert record["cells"][0]["windows"] and "engine_after" in record["cells"][0]
+    assert {c["smallest_draw_bytes"] for c in record["cells"]} == {4_800}
+    assert record["cells"][0]["over_smallest_draw"] == pytest.approx(1.0)
     assert not any(any(c["problems"].values()) for c in record["cells"])
     lines = (out / record["replies_file"]).read_text(encoding="utf-8").splitlines()
     assert len(lines) >= 8 and json.loads(lines[0])["mix"] == "1+1"

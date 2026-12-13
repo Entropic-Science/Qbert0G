@@ -25,9 +25,12 @@
   (`2+3`: two card replies beside three on the control; `0+4`: the control
   alone) through the engine with the request a study sends, and reads the
   engine's token logs: a cell passes when no token fell back, every card reply
-  stayed on one card, no two card replies at once shared a card, and the card
-  streams kept the control streams' tokens per second within the margin. The
-  discard is an argument (`--discard-bits`). The record
+  stayed on one card, no two card replies at once shared a card, the card
+  streams kept the control streams' tokens per second within the margin, and
+  all streams kept those of the same mix at the smallest draw size. Only the
+  last comparison finds a draw that is too large: the engine waits for the
+  slowest draw of a batch, so a card draw slows the control replies beside it
+  as much as its own. The discard is an argument (`--discard-bits`). The record
   `throughput_<UTC>.json` is replaced by `throughput_reads_<UTC>.json` and
   `throughput_streams_<UTC>.json`; `compare_concurrency`,
   `largest_passing_draw` and `draw_size_grid` are gone.

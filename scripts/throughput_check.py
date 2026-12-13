@@ -26,12 +26,18 @@ Two commands, one record each:
     Through the engine: each mix at each draw size. Per source it reports the
     tokens per second of a stream and of all streams, and from the engine's
     token logs the fallback tokens, the time between tokens, and which card
-    served each card reply. A cell passes when nothing failed, no token fell
-    back, every card reply stayed on one card, no two card replies that
+    served each card reply. A cell is sound when nothing failed, no token
+    fell back, every card reply stayed on one card, no two card replies that
     overlapped in time shared a card, and the card streams kept the control
-    streams' tokens per second within the margin (default 5%). Per mix the
-    largest draw size that passed is named. With ``--window-s`` a cell is
-    also reported in windows of time, for a long run at one point.
+    streams' tokens per second within the margin (default 5%). It passes
+    when it is sound and its streams kept, within the margin, the tokens per
+    second of the same mix at the smallest draw size of the run. The second
+    comparison is the one that finds a draw that is too large: an engine
+    that samples the replies of a batch in one step waits for the slowest
+    draw of the batch, so a card draw slows the control replies beside it
+    as much as its own. Per mix the largest draw size that passed is named.
+    With ``--window-s`` a cell is also reported in windows of time, for a
+    long run at one point.
 
 Both read the engine's ``/metrics`` and say so in the record if requests
 other than the tool's own were running: the check is meant to run while
@@ -572,7 +578,11 @@ def summarise_cell(
     margin: float = DEFAULT_MARGIN,
     window_s: float = 0.0,
 ) -> dict[str, object]:
-    """What a cell measured, and whether it passed (see the module text)."""
+    """What a cell measured, and whether it is sound (see the module text).
+
+    ``passed`` is the cell's own verdict here; :func:`compare_with_smallest_draw`
+    adds the comparison with the same mix at the smallest draw size.
+    """
     figures = {
         source: source_figures([r for r in replies if r.source == source], start)
         for source in (CARDS, CONTROL)
@@ -590,21 +600,50 @@ def summarise_cell(
         "card_conflicts": len(conflicts),
         "wrong_draw_size": sum(1 for r in replies if r.rows and r.draw_sizes != [draw_bytes]),
     }
+    total = sum(f["tokens_per_s_total"] for f in figures.values())
+    sound = not any(problems.values()) and (ratio is None or ratio >= 1.0 - margin)
     cell: dict[str, object] = {
         "mix": str(mix),
         "draw_bytes": draw_bytes,
         "seconds": max((r.ended for r in replies if r.counted), default=start) - start,
         **figures,
-        "tokens_per_s_total": sum(f["tokens_per_s_total"] for f in figures.values()),
+        "tokens_per_s_total": total,
+        "tokens_per_s_per_stream": total / (mix.cards + mix.control),
         "cards_over_control": ratio,
         "problems": problems,
         "conflicts": conflicts[:20],
         "error_examples": sorted({r.error for r in replies if r.error})[:5],
-        "passed": not any(problems.values()) and (ratio is None or ratio >= 1.0 - margin),
+        "sound": sound,
+        "passed": sound,
     }
     if window_s > 0:
         cell["windows"] = windows(replies, start, window_s)
     return cell
+
+
+def compare_with_smallest_draw(
+    cells: Sequence[dict[str, object]], *, margin: float = DEFAULT_MARGIN
+) -> None:
+    """Hold every cell against the cell of its mix at the smallest draw size.
+
+    Sets ``over_smallest_draw``, the tokens per second of a stream over those
+    of the same mix at ``smallest_draw_bytes``, and ``passed``: the cell is
+    sound and that ratio is within *margin* of 1. A slow draw slows every
+    stream of an engine's batch alike, so this is the comparison that shows
+    what a draw size costs. Works on the cells of a stored record too.
+    """
+    smallest: dict[str, dict[str, object]] = {}
+    for cell in cells:
+        mix = str(cell["mix"])
+        if mix not in smallest or cell["draw_bytes"] < smallest[mix]["draw_bytes"]:
+            smallest[mix] = cell
+    for cell in cells:
+        base = smallest[str(cell["mix"])]
+        base_rate = base["tokens_per_s_per_stream"]
+        ratio = cell["tokens_per_s_per_stream"] / base_rate if base_rate else None
+        cell["smallest_draw_bytes"] = base["draw_bytes"]
+        cell["over_smallest_draw"] = ratio
+        cell["passed"] = bool(cell["sound"]) and (ratio is None or ratio >= 1.0 - margin)
 
 
 def largest_passing(cells: Sequence[Mapping[str, object]]) -> dict[str, int | None]:
@@ -886,13 +925,14 @@ def cell_line(cell: Mapping[str, object]) -> str:
         for source in (CARDS, CONTROL)
         if source in cell
     ]
-    ratio = cell["cards_over_control"]
+    ratio, over = cell["cards_over_control"], cell.get("over_smallest_draw")
     bad = {k: v for k, v in cell["problems"].items() if v}
     return (
         f"  {cell['mix']:>5} at {cell['draw_bytes']:>7} bytes: "
         + ", ".join(parts)
         + f", total {cell['tokens_per_s_total']:.1f} tok/s"
         + (f", cards/control {ratio:.3f}" if ratio is not None else "")
+        + (f", over {cell['smallest_draw_bytes']} bytes {over:.3f}" if over is not None else "")
         + (" pass" if cell["passed"] else f" FAIL {bad or ''}")
     )
 
@@ -1007,6 +1047,7 @@ def run_streams(args: argparse.Namespace) -> Path:
             if note:
                 notes.append(f"{mix} at {n}: {note}")
             record["cells"].append(cell)
+            compare_with_smallest_draw(record["cells"], margin=args.margin)
             record["largest_passing_draw"] = largest_passing(record["cells"])
             record["other_traffic"] = "; ".join(notes)
             write_record(record, path)

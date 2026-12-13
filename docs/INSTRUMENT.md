@@ -311,10 +311,21 @@ between tokens and the card that served each card reply. A cell passes when:
 - every card reply was served by one card, and no two card replies that
   overlapped in time were served by the same card,
 - the card streams kept the control streams' tokens per second within 5%
-  (`--margin`).
+  (`--margin`),
+- its streams kept, within the same margin, the tokens per second of the same
+  mix at the smallest draw size of the run.
+
+The last comparison is the one that finds a draw that is too large. The
+engine samples the replies of a batch in one step and waits for the slowest
+draw of the batch, so a card draw slows the control replies beside it as much
+as its own: on the box the two kinds stayed within 0.3% of each other at
+every draw size while both slowed together. Give the run the standard draw
+size as its smallest.
 
 For each mix the largest draw size that passed is named. `--window-s` also
-reports a cell in windows of time, for a long run at one point.
+reports a cell in windows of time, for a long run at one point. Keep the
+streams of a mix within the engine's `--max-num-seqs`: beyond it replies wait
+in the engine's queue, and the sum of the streams' rates overstates the total.
 
 The records are `throughput_reads_<UTC>.json` and
 `throughput_streams_<UTC>.json` (with one line per reply in
