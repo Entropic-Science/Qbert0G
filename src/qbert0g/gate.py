@@ -6,23 +6,26 @@ limiting, byte caps, source routing (devices, PRNG controls, profiles —
 via the :class:`~qbert0g.sources.SourceRouter`), provenance logging and
 usage accounting behave identically regardless of which protocol a
 client speaks.
+
+No step of it waits for the database: keys and usage are asked of the
+in-memory :class:`~qbert0g.accounting.Accounting`. The only disk write of
+a request is its provenance record, an append without a sync.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import grpc
 
+from .accounting import Accounting
 from .affinity import PinError
 from .baseline import Observation
 from .config import RAW_REFERENCES, Config
-from .database import Database
 from .profiles import (
     CONDITIONING_HEADER,
     ConditioningError,
@@ -42,22 +45,28 @@ logger = logging.getLogger(__name__)
 
 
 class RateLimiter:
-    """In-memory sliding-window rate limiter (per key, per minute)."""
+    """In-memory sliding-window rate limiter (per key, per minute).
+
+    The window of a key is a queue of its request times, oldest first:
+    a request drops the times that have left the window from the front
+    and adds its own at the back, so its cost does not grow with the
+    rate. Single event loop, no await inside: no lock is needed.
+    """
+
+    WINDOW_S = 60.0
 
     def __init__(self) -> None:
-        self._request_times: dict[str, list[float]] = defaultdict(list)
-        self._lock = asyncio.Lock()
+        self._request_times: dict[str, deque[float]] = defaultdict(deque)
 
-    async def allow(self, key_id: str, limit: int) -> bool:
-        async with self._lock:
-            now = time.time()
-            window = [ts for ts in self._request_times[key_id] if ts > now - 60]
-            if len(window) >= limit:
-                self._request_times[key_id] = window
-                return False
-            window.append(now)
-            self._request_times[key_id] = window
-            return True
+    def allow(self, key_id: str, limit: int) -> bool:
+        now = time.monotonic()
+        window = self._request_times[key_id]
+        while window and window[0] <= now - self.WINDOW_S:
+            window.popleft()
+        if len(window) >= limit:
+            return False
+        window.append(now)
+        return True
 
 
 @dataclass(frozen=True)
@@ -107,9 +116,9 @@ class RequestGate:
     request may pull off a device); daily usage still counts served bytes.
     """
 
-    def __init__(self, config: Config, db: Database, router: SourceRouter) -> None:
+    def __init__(self, config: Config, accounting: Accounting, router: SourceRouter) -> None:
         self._config = config
-        self._db = db
+        self._accounting = accounting
         self._router = router
         self._rate_limiter = RateLimiter()
 
@@ -127,8 +136,8 @@ class RequestGate:
         """Validate the request end-to-end and read fresh bytes.
 
         Aborts the RPC (raising) with the appropriate status code on any
-        failure; on success writes the provenance record, records usage,
-        and returns a :class:`Measurement`. *protocol* / *sequence_id*
+        failure; on success writes the provenance record, counts the usage
+        (in memory) and returns a :class:`Measurement`. *protocol* / *sequence_id*
         exist solely for the provenance record.
 
         *requested_source_id* overrides the API key's source binding —
@@ -159,7 +168,7 @@ class RequestGate:
         rate_limit = key_info.get("rate_limit")
         if rate_limit is None:
             rate_limit = config.limits.rate_limit_per_minute
-        if not await self._rate_limiter.allow(key_info["id"], rate_limit):
+        if not self._rate_limiter.allow(key_info["id"], rate_limit):
             await context.abort(
                 grpc.StatusCode.RESOURCE_EXHAUSTED,
                 f"Rate limit exceeded. Limit: {rate_limit} requests per minute.",
@@ -226,7 +235,7 @@ class RequestGate:
         daily_limit = key_info.get("daily_byte_limit")
         if daily_limit is None:
             daily_limit = config.limits.max_bytes_per_day
-        today_usage = await self._db.get_usage_today(key_info["id"])
+        today_usage = self._accounting.usage_today(key_info["id"])
         if today_usage["bytes_served"] + num_bytes > daily_limit:
             await context.abort(
                 grpc.StatusCode.RESOURCE_EXHAUSTED,
@@ -354,7 +363,7 @@ class RequestGate:
             # provenance.strict: an unrecorded request must not be served.
             await context.abort(grpc.StatusCode.INTERNAL, str(exc))
 
-        await self._db.record_usage(key_info["id"], num_bytes)
+        self._accounting.record(key_info["id"], num_bytes)
         return Measurement(
             data=bytes(served),
             device_id=read.source_id,
@@ -391,7 +400,7 @@ class RequestGate:
                 grpc.StatusCode.UNAUTHENTICATED,
                 f"API key required (pass via metadata key {self._config.auth.header!r})",
             )
-        key_info = await self._db.validate_api_key(api_key)
+        key_info = await self._accounting.authenticate(api_key)
         if not key_info:
             await context.abort(grpc.StatusCode.UNAUTHENTICATED, "Invalid API key")
         return metadata, key_info

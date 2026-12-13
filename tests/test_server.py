@@ -122,7 +122,7 @@ class TestEntropyService:
                 entropy_service_pb2.EntropyRequest(bytes_needed=20), metadata=METADATA
             )
         key = await server.db.validate_api_key(ADMIN_KEY)
-        usage = await server.db.get_usage_today(key["id"])
+        usage = server.accounting.usage_today(key["id"])
         assert usage["bytes_served"] == 30
         assert usage["requests"] == 2
 
@@ -363,7 +363,7 @@ class TestDrawContextServed:
 
     async def test_end_of_reply_reads_nothing(self, server, address):
         key = await server.db.validate_api_key(ADMIN_KEY)
-        usage_before = await server.db.get_usage_today(key["id"])
+        usage_before = server.accounting.usage_today(key["id"])
         async with grpc.aio.insecure_channel(address) as channel:
             stub = entropy_service_pb2_grpc.EntropyServiceStub(channel)
             unary = await stub.GetEntropy(
@@ -387,7 +387,7 @@ class TestDrawContextServed:
         assert unary.data == b"" and unary.sequence_id == 8 and unary.api_level == 2
         assert [len(r.data) for r in streamed] == [16, 0, 16]  # the stream lives on
         assert [r.sequence_id for r in streamed] == [1, 2, 3]
-        usage = await server.db.get_usage_today(key["id"])
+        usage = server.accounting.usage_today(key["id"])
         assert usage["requests"] == usage_before["requests"] + 2  # the two reads only
         assert usage["bytes_served"] == usage_before["bytes_served"] + 32
         records = Path(server.config.provenance.path).read_text().splitlines()

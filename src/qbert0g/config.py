@@ -358,6 +358,11 @@ class ConditioningConfig:
         return self.keys == "any" or key in self.keys
 
 
+#: Upper bound of ``database.sync_interval`` in seconds: how long a key
+#: change may take to reach a running daemon, and how much usage counting a
+#: killed daemon may lose.
+MAX_DATABASE_SYNC_INTERVAL = 60.0
+
 #: Raw references a request may name (spec 2.1). ``ideal`` does nothing on
 #: the server; ``frozen`` and ``sliding`` need a tracked source.
 RAW_REFERENCES = ("ideal", "frozen", "sliding")
@@ -420,6 +425,9 @@ class Config:
     profiles_defaults: ProfilesDefaultsConfig = field(default_factory=ProfilesDefaultsConfig)
     provenance: ProvenanceConfig = field(default_factory=ProvenanceConfig)
     database_path: str = "./qbert0g.db"
+    #: Seconds between two syncs of the in-memory keys and usage with the
+    #: database (accounting.py): usage is written, keys are read again.
+    database_sync_interval: float = 2.0
     integration: IntegrationConfig = field(default_factory=IntegrationConfig)
     coherence: CoherenceConfig = field(default_factory=CoherenceConfig)
     purity: PurityConfig = field(default_factory=PurityConfig)
@@ -638,7 +646,15 @@ class Config:
             raise ConfigError("provenance: `keep_files` must be >= 0")
 
         db = data.get("database", {}) or {}
-        _check_keys("database", db, {"path"})
+        _check_keys("database", db, {"path", "sync_interval"})
+        database_sync_interval = float(db.get("sync_interval", cls.database_sync_interval))
+        if not 0.0 < database_sync_interval <= MAX_DATABASE_SYNC_INTERVAL:
+            raise ConfigError(
+                "database: `sync_interval` must be above 0 and at most "
+                f"{MAX_DATABASE_SYNC_INTERVAL:.0f} seconds (a disabled key keeps working, "
+                f"and a killed daemon loses usage counts, for that long), "
+                f"got {database_sync_interval}"
+            )
 
         integration = _parse_integration(
             data.get("integration", {}) or {}, devices=devices, controls=controls
@@ -665,6 +681,7 @@ class Config:
             profiles_defaults=profiles_defaults,
             provenance=provenance,
             database_path=str(db.get("path", "./qbert0g.db")),
+            database_sync_interval=database_sync_interval,
             integration=integration,
             coherence=coherence,
             purity=purity,

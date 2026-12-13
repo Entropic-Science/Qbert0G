@@ -19,7 +19,7 @@ cli.py  ──►  server.py  ──►  gate.py  ──►  sources.py (SourceR
                  │               │             ├──► profiles.py  (transforms)
                  ├──► proto/     │             ├──► controls.py  (PRNG sources)
                  │               │             └──► devices.py
-                 │               └──► database.py
+                 │               └──► accounting.py ──► database.py
                  ├──► coherence.py ──► sources.py   (CoherenceMonitor)
                  ├──► integrators.py ──► fingerprint.py
                  └──► purity.py      ──► fingerprint.py
@@ -36,7 +36,17 @@ them directly for the offline commands (`draws pull`, `coherence null`,
 - `config.py` — strict schema; **unknown keys are a startup error**. All
   tunables live here; no other module reads YAML or env vars.
 - `database.py` — API keys (SHA-256 hashed) + usage in SQLite. No singleton:
-  `Database(path)`, `connect(bootstrap_admin_key=...)`.
+  `Database(path)`, `connect(bootstrap_admin_key=...)`. A commit is a
+  synchronous disk write and the one connection runs statements one after
+  the other, so **no request calls it**: `server.py` and the CLI do.
+- `accounting.py` — `Accounting(db, sync_interval)`: the keys and today's
+  usage in memory, which is all the gate asks (`authenticate`,
+  `usage_today`, `record`; only a key it has not seen is looked up in the
+  database). Every `database.sync_interval` seconds, and once more at stop,
+  it writes what it counted in ONE transaction (`Database.write_usage`) and
+  reads the keys again. Limits are checked against the count in memory,
+  never against the database. The sync task is stopped by an event, not
+  cancelled: a write cut off halfway could be committed with the next one.
 - `devices.py` — `DeviceManager(config)`: pyqcc drivers (firefly / qcicada /
   dragonfly), `ChardevDevice` (PCIe Dragonfly at `/dev/qrngDF*`; DMA reads,
   no pyqcc/post-processing; sysfs `ready_count` drain + `error_present`/
@@ -88,7 +98,12 @@ them directly for the offline commands (`draws pull`, `coherence null`,
 - `gate.py` — `RequestGate.measure(context, n, protocol=..., sequence_id=...,
   requested_source_id=..., provenance_extras=...)`:
   auth → rate limit → conditioning → byte caps → source read → provenance
-  → usage record.
+  → usage count. Auth, the daily limit and the usage count are answered by
+  `accounting.py` in memory; the provenance append is the only disk write.
+  **Never put a database call, an `fsync` or any other wait for a disk on
+  this path**: an engine waits a bounded time for a token's bytes and labels
+  the token a fallback when they are late (`scripts/draw_latency.py` is the
+  check, `tests/test_accounting.py` the guard).
   **Every RPC of all three services goes through this one method**; never add
   a second validation path. API keys bind to ANY source id.
 - `server.py` — the three servicers + `QpiContext` composition +

@@ -5,13 +5,22 @@ at creation. Per-key overrides (rate limit, daily byte cap, per-request
 cap) fall back to the service-wide defaults in ``limits`` when NULL.
 
 No global singleton: construct ``Database(path)`` and ``connect()`` it.
+
+A commit here is a synchronous disk write (milliseconds), and one
+connection runs its statements one after the other. So nothing in this
+module is called while a request is served: the daemon reads keys and
+counts usage in memory (:mod:`.accounting`) and comes here between
+requests, to read the keys again and to write what it counted
+(:meth:`Database.write_usage`, one transaction).
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import secrets
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 
 import aiosqlite
@@ -27,6 +36,10 @@ class Database:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
         self._conn: aiosqlite.Connection | None = None
+        # One writer at a time on the one connection: statements of two
+        # tasks would otherwise share a transaction, and the rollback of
+        # one would undo the other.
+        self._write_lock = asyncio.Lock()
 
     async def connect(self, bootstrap_admin_key: str = "") -> None:
         """Open the database, create tables, and seed the bootstrap admin.
@@ -89,22 +102,25 @@ class Database:
         await self.conn.commit()
 
     async def _create_bootstrap_admin(self, api_key: str) -> None:
-        key_hash = self._hash_key(api_key)
+        key_hash = self.hash_key(api_key)
         cursor = await self.conn.execute(
             "SELECT id FROM api_keys WHERE key_hash = ?", (key_hash,)
         )
         if await cursor.fetchone():
             return
-        await self.conn.execute(
-            """INSERT INTO api_keys
-               (id, key_hash, key_prefix, name, primary_device_id, is_admin, enabled, created_at)
-               VALUES (?, ?, ?, ?, ?, 1, 1, ?)""",
-            (str(uuid.uuid4()), key_hash, api_key[:8], "Bootstrap Admin", "*", _utcnow()),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """INSERT INTO api_keys
+                   (id, key_hash, key_prefix, name, primary_device_id, is_admin, enabled,
+                    created_at)
+                   VALUES (?, ?, ?, ?, ?, 1, 1, ?)""",
+                (str(uuid.uuid4()), key_hash, api_key[:8], "Bootstrap Admin", "*", _utcnow()),
+            )
+            await self.conn.commit()
 
     @staticmethod
-    def _hash_key(api_key: str) -> str:
+    def hash_key(api_key: str) -> str:
+        """The stored form of a key: its SHA-256, in hex."""
         return hashlib.sha256(api_key.encode()).hexdigest()
 
     @staticmethod
@@ -124,25 +140,26 @@ class Database:
         api_key = self._generate_key()
         key_id = str(uuid.uuid4())
         now = _utcnow()
-        await self.conn.execute(
-            """INSERT INTO api_keys
-               (id, key_hash, key_prefix, name, primary_device_id, is_admin, enabled,
-                rate_limit, daily_byte_limit, max_bytes_per_request, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)""",
-            (
-                key_id,
-                self._hash_key(api_key),
-                api_key[:8],
-                name,
-                primary_device_id,
-                1 if is_admin else 0,
-                rate_limit,
-                daily_byte_limit,
-                max_bytes_per_request,
-                now,
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """INSERT INTO api_keys
+                   (id, key_hash, key_prefix, name, primary_device_id, is_admin, enabled,
+                    rate_limit, daily_byte_limit, max_bytes_per_request, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)""",
+                (
+                    key_id,
+                    self.hash_key(api_key),
+                    api_key[:8],
+                    name,
+                    primary_device_id,
+                    1 if is_admin else 0,
+                    rate_limit,
+                    daily_byte_limit,
+                    max_bytes_per_request,
+                    now,
+                ),
+            )
+            await self.conn.commit()
         return api_key, {
             "id": key_id,
             "name": name,
@@ -156,34 +173,20 @@ class Database:
         }
 
     async def validate_api_key(self, api_key: str) -> dict | None:
-        """Return key info for a valid, enabled key; else ``None``."""
+        """Return key info for a valid, enabled key; else ``None``.
+
+        Reads only. The time a key was last used is written with the usage
+        (:meth:`write_usage`), not here.
+        """
+        row = (await self.load_api_keys()).get(self.hash_key(api_key))
+        return row if row and row["enabled"] else None
+
+    async def load_api_keys(self) -> dict[str, dict]:
+        """Every key, enabled or not, by its hash: what the daemon holds in memory."""
         cursor = await self.conn.execute(
-            """SELECT id, name, primary_device_id, is_admin, enabled,
-                      rate_limit, daily_byte_limit, max_bytes_per_request,
-                      created_at
-               FROM api_keys WHERE key_hash = ?""",
-            (self._hash_key(api_key),),
+            f"SELECT key_hash, {self._KEY_COLUMNS} FROM api_keys"  # noqa: S608
         )
-        row = await cursor.fetchone()
-        if not row or not row["enabled"]:
-            return None
-        now = _utcnow()
-        await self.conn.execute(
-            "UPDATE api_keys SET last_used_at = ? WHERE id = ?", (now, row["id"])
-        )
-        await self.conn.commit()
-        return {
-            "id": row["id"],
-            "name": row["name"],
-            "primary_device_id": row["primary_device_id"],
-            "is_admin": bool(row["is_admin"]),
-            "enabled": True,
-            "rate_limit": row["rate_limit"],
-            "daily_byte_limit": row["daily_byte_limit"],
-            "max_bytes_per_request": row["max_bytes_per_request"],
-            "created_at": row["created_at"],
-            "last_used_at": now,
-        }
+        return {row["key_hash"]: self._row_to_info(row) for row in await cursor.fetchall()}
 
     @staticmethod
     def _row_to_info(row: aiosqlite.Row) -> dict:
@@ -246,27 +249,64 @@ class Database:
         if not updates:
             return True
         params.append(key_id)
-        cursor = await self.conn.execute(
-            f"UPDATE api_keys SET {', '.join(updates)} WHERE id = ?", params  # noqa: S608
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            cursor = await self.conn.execute(
+                f"UPDATE api_keys SET {', '.join(updates)} WHERE id = ?", params  # noqa: S608
+            )
+            await self.conn.commit()
         return cursor.rowcount > 0
 
     async def delete_api_key(self, key_id: str) -> bool:
-        cursor = await self.conn.execute("DELETE FROM api_keys WHERE id = ?", (key_id,))
-        await self.conn.commit()
+        async with self._write_lock:
+            cursor = await self.conn.execute("DELETE FROM api_keys WHERE id = ?", (key_id,))
+            await self.conn.commit()
         return cursor.rowcount > 0
 
-    async def record_usage(self, key_id: str, bytes_served: int) -> None:
-        await self.conn.execute(
-            """INSERT INTO usage_records (key_id, date, requests, bytes_served)
-               VALUES (?, ?, 1, ?)
-               ON CONFLICT(key_id, date) DO UPDATE SET
-                   requests = requests + 1,
-                   bytes_served = bytes_served + ?""",
-            (key_id, date.today().isoformat(), bytes_served, bytes_served),
+    async def write_usage(
+        self,
+        usage: Mapping[tuple[str, str], tuple[int, int]],
+        last_used: Mapping[str, str] | None = None,
+    ) -> None:
+        """Add counted usage to the ledger, in one transaction.
+
+        *usage* maps ``(key id, day)`` to the ``(requests, bytes served)``
+        to ADD to that day's row; *last_used* maps a key id to the time it
+        was last used. Either everything is written or nothing is: on any
+        failure the transaction is rolled back and the error is raised, so
+        the caller keeps its counts and writes them again. Usage of a key
+        that no longer exists is dropped.
+        """
+        async with self._write_lock:
+            try:
+                await self.conn.executemany(
+                    """INSERT INTO usage_records (key_id, date, requests, bytes_served)
+                       SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM api_keys WHERE id = ?)
+                       ON CONFLICT(key_id, date) DO UPDATE SET
+                           requests = requests + excluded.requests,
+                           bytes_served = bytes_served + excluded.bytes_served""",
+                    [
+                        (key_id, day, requests, served, key_id)
+                        for (key_id, day), (requests, served) in usage.items()
+                    ],
+                )
+                await self.conn.executemany(
+                    "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
+                    [(when, key_id) for key_id, when in (last_used or {}).items()],
+                )
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
+
+    async def load_usage(self, day: str) -> dict[str, tuple[int, int]]:
+        """``key id -> (requests, bytes served)`` of *day* (an ISO date)."""
+        cursor = await self.conn.execute(
+            "SELECT key_id, requests, bytes_served FROM usage_records WHERE date = ?", (day,)
         )
-        await self.conn.commit()
+        return {
+            row["key_id"]: (row["requests"], row["bytes_served"])
+            for row in await cursor.fetchall()
+        }
 
     async def get_usage_today(self, key_id: str) -> dict:
         cursor = await self.conn.execute(

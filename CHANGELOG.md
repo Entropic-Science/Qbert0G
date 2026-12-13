@@ -2,8 +2,55 @@
 
 ## Unreleased
 
+### Changed
+
+- **A request no longer waits for the database.** Every request used to pay
+  two synchronous SQLite commits on the daemon's one connection (the time the
+  key was last used, and its usage count): 5 ms of a 6 ms draw on the
+  deployment box, for a card and for a PRNG control alike, with all keys and
+  sources queued behind the same disk. At 160 draws per second the median
+  draw took 13 to 14 ms and the slowest percent 65 ms and more. Keys and
+  today's usage are now held in memory (`accounting.py`) and the database is
+  written behind the requests: one transaction every `database.sync_interval`
+  seconds (new key, default 2, at most 60) and one more when the daemon
+  stops. What this changes for an operator:
+  - The daily byte limit is checked against the count in memory, so it is as
+    exact as before. `qbert0g keys usage` reads the database and can be
+    behind by one interval while the daemon runs.
+  - A change made with `qbert0g keys` (a limit, `disable`, `delete`) reaches
+    a running daemon with its next sync, within one interval, and no longer
+    with the next request. A new key works at once.
+  - A daemon that is killed loses the usage counts of at most one interval.
+    A clean stop (SIGTERM, SIGINT) loses nothing. A failed write is logged
+    and its counts go out with the next sync.
+  - The provenance log is unchanged: one record per served request, written
+    before the bytes leave (an append of about 10 microseconds).
+  - One daemon per database file.
+- **The rate limiter's cost no longer grows with the rate.** A key's window
+  is a queue of request times: a request drops the expired ones from the
+  front and adds its own. It used to rebuild the whole window on every
+  request (0.17 ms per request at 160 requests per second).
+- **`qbert0g sources list` opens no device.** It lists what the config names
+  (availability `configured (not probed)`). Beside a running daemon the old
+  behaviour failed with "Device or resource busy" on every card and showed
+  them as `error`. `--probe` opens the devices as before and reports their
+  availability: only while no daemon runs, because a card allows one reader
+  and its error bits clear when read.
+- `Database.validate_api_key` only reads; `Database.record_usage` is replaced
+  by `Database.write_usage` (many keys and days, one transaction, rolled back
+  as a whole on failure). `RequestGate` takes the `Accounting`, not the
+  `Database`.
+
 ### Added
 
+- **`scripts/draw_latency.py`: does the latency of a draw stay flat under
+  load?** Sends standard AES-conditioned draws at a fixed total rate from one
+  process per client (one per card, pinned, and any number on a control) for
+  a fixed time, on a clock, so a slow server shows as latency. Writes
+  `draw_latency_<UTC>.json` with median, 95th and 99th percentile per minute
+  and for the whole run, and a verdict: flat when the 95th percentile of every
+  later minute stays within 1.5 times that of the first five (or within one
+  millisecond) and no draw failed. Keys come from the environment.
 - **Characterisation, the instrument check and the throughput check**
   (spec 5.7 and 11). `scripts/record_dump.py` takes raw dumps of one card
   through the running daemon with a JSONL manifest (UTC time, offset, length,
