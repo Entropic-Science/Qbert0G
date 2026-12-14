@@ -187,7 +187,7 @@ class AuthConfig:
 class LimitsConfig:
     """Service-wide default caps (overridable per API key)."""
 
-    max_bytes_per_request: int = 16_384
+    max_bytes_per_request: int = 2_097_152  # 2 MiB
     max_bytes_per_day: int = 104_857_600  # 100 MB
     rate_limit_per_minute: int = 200
 
@@ -512,7 +512,7 @@ class Config:
             "limits", lim, {"max_bytes_per_request", "max_bytes_per_day", "rate_limit_per_minute"}
         )
         limits = LimitsConfig(
-            max_bytes_per_request=int(lim.get("max_bytes_per_request", 16_384)),
+            max_bytes_per_request=int(lim.get("max_bytes_per_request", 2_097_152)),
             max_bytes_per_day=int(lim.get("max_bytes_per_day", 104_857_600)),
             rate_limit_per_minute=int(lim.get("rate_limit_per_minute", 200)),
         )

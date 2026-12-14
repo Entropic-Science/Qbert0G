@@ -20,11 +20,11 @@ z = (M - ref_mean) / ref_se
 u = Phi(z)            # clamped away from 0 and 1, as before
 ```
 
-The **standard draw** is 4,800 bytes to the amplifier. Under the default AES
-conditioning (below) the server reads 12,800 raw bytes to serve them. A study
-file without a conditioning block keeps 10,000 bytes. The key's
-`limits.max_bytes_per_request` default of 16,384 holds the 12,800 raw bytes of
-a standard conditioned draw.
+The **research draw** of qr-llm-evals is 25,600 bytes to the amplifier. Under
+AES conditioning at 88 bits discarded (below) the server reads 81,920 raw
+bytes to serve them. A study file without a conditioning block keeps 10,000
+bytes. The key's `limits.max_bytes_per_request` default of 2 MiB holds the
+raw bytes of such a draw.
 
 ## 2. The two paths
 

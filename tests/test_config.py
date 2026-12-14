@@ -19,7 +19,7 @@ class TestDefaults:
         assert config.post_processing_mode == "raw"
         assert config.freshness.flush_device_buffer is True
         assert config.freshness.emit_generation_timestamp is True
-        assert config.limits.max_bytes_per_request == 16384
+        assert config.limits.max_bytes_per_request == 2_097_152
         assert config.auth.header == "api-key"
 
     def test_qcc_mode_mapping(self):

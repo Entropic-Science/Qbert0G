@@ -127,7 +127,7 @@ Instead of raw bytes, a *draw* returns one server-side **integrated** value: the
 
 **Response (`DrawResponse`):** `u` (double, clamped to `(1e-10, 1-1e-10)` — never 0.0/1.0 on success), `z` (double), `sequence_id`, `generation_timestamp_ns`, `source_id`, `coherence_z` + `coherence_valid` + `coherence_r` (the live cross-device coherence snapshot; `coherence_valid=false` whenever the monitor is disabled, stale, or never computed — never a fake zero), `purity_label` (canonical string, see below), `integrated_bytes`, `integrator`.
 
-RPCs: `GetDraw` (unary) and `StreamDraws` (bidirectional). Every draw passes the same `RequestGate` as the byte protocols — `block_bytes` is the accounted quantity, so draw-serving API keys need `max_bytes_per_request >= integration.block_bytes` (the service-wide default of 16384 is far below the 2 MiB default block).
+RPCs: `GetDraw` (unary) and `StreamDraws` (bidirectional). Every draw passes the same `RequestGate` as the byte protocols — `block_bytes` is the accounted quantity, so draw-serving API keys need `max_bytes_per_request >= integration.block_bytes` (the service-wide default of 2 MiB holds the default block).
 
 Serving a draw requires configuration: `integration.sources` lists the drawable ids and **each must declare a `fingerprint:` path** (fitted offline with `scripts/fit_fingerprint.py`); a missing or invalid fingerprint refuses server startup — there are no silent ideal-value baselines. Profiles are not drawable in this iteration.
 
@@ -366,7 +366,7 @@ auth:
   api_key: "..."               # bootstrap admin key
   header: "api-key"
 limits:
-  max_bytes_per_request: 16384
+  max_bytes_per_request: 2097152
   max_bytes_per_day: 104857600
   rate_limit_per_minute: 200
 post_processing:
