@@ -39,11 +39,11 @@ auth:
 # NOTE (QPI draws): a PurityService draw accounts its whole integration
 # block against the key's limits, so draw-serving keys need
 # max_bytes_per_request >= integration.block_bytes (2097152 at the
-# default) — raise it here or per key; the 16384 default below refuses
-# default-size draws. 16384 does hold the 12,800 raw bytes of a standard
-# conditioned draw (4,800 bytes served under aes128 at 80 bits discarded).
+# default), which the 2 MiB default below holds. It also holds the 81,920
+# raw bytes of a research draw (25,600 bytes served under aes128 at 88 bits
+# discarded: 5 of every 16 bytes).
 limits:
-  max_bytes_per_request: 16384
+  max_bytes_per_request: 2097152
   max_bytes_per_day: 104857600   # 100 MB
   rate_limit_per_minute: 200
 

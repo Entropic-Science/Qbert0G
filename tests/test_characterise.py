@@ -351,5 +351,6 @@ def test_example_configs_name_the_draw_cap():
     for path in (root / "config.yaml.example",
                  root / "deployments" / "qr-server" / "qbert0g.config.yaml.example"):
         text = path.read_text(encoding="utf-8")
-        assert "12,800 raw bytes of a standard" in text, path
+        words = " ".join(text.replace("#", " ").split())
+        assert "81,920 raw bytes of a research draw" in words, path
         assert "reference:" in text and "pools:" in text, path
