@@ -137,7 +137,7 @@ Beyond physical devices, the server exposes two more source categories under
 the **same id namespace** (API keys bind to any of them):
 
 - **PRNG controls** (`controls:` in config) — seeded pseudorandom sources,
-  loudly NOT quantum: `prng_uniform` (PCG64 raw-word stream) and
+  loudly NOT quantum: `prng_uniform` (numpy Philox raw words, keyed at each token's position) and
   `prng_markov` (order-1 byte Markov chain fitted to a specific card's
   statistical fingerprint via `scripts/fit_markov.py`) and `prng_resample`
   (seeded-PRNG-chosen contiguous windows of a frozen recorded device pool,

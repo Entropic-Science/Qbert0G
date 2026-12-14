@@ -17,7 +17,8 @@
 #
 # Validation is strict: unknown keys are rejected at startup (a typo must
 # never silently change what randomness is served). Copy to
-# /etc/qthought/qbert0g.config.yaml and fill in the bootstrap key.
+# /etc/qbert0g/qbert0g.config.yaml (the path qbert0g.service reads) and fill
+# in the bootstrap key. The fingerprints stay under /etc/qthought/ on qr-server.
 
 # ── Wire / transport ─────────────────────────────────────────────────────────
 server:
@@ -140,7 +141,8 @@ devices:
 # `kind: "prng"` provenance records — never laundered as quantum. No control
 # fronts a live card and none appears in integration.sources.
 controls:
-  # Canonical uniform stream: numpy PCG64 raw 64-bit outputs, little-endian.
+  # Canonical uniform stream: numpy Philox raw 64-bit outputs, little-endian,
+  # keyed at the token's position (src/qbert0g/controls.py).
   - id: "prng_uniform"
     type: "prng_uniform"
     seed: "0x9e3779b97f4a7c15f39cc0605cedc834"
@@ -186,7 +188,7 @@ pools:
   - id: "dragonfly"
     devices: ["dragonfly-0", "dragonfly-1"]   # order is preference
     active_window_s: 5.0
-    affinity_ttl_s: 21600                     # 6 h: a frozen reply returns to its card
+    affinity_ttl_s: 21600                     # 6 h: a reply that pauses (preempted) keeps its card
 
 # ── QPI: server-side integration, coherence, purity ─────────────────────────
 # One whole-block integrated draw (u) per PurityService request. Both cards
