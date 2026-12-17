@@ -443,6 +443,27 @@ Qbert0G/
 - **Port already in use** — change `server.listen` in `config.yaml`.
 - **Device permission denied** — add the service user to the `dialout` group.
 
+## Learnings
+
+What serving the qr-llm-evals research harness taught us (December 2026):
+
+- **The entropy server can be the bottleneck, not the cards.** Before 1.1.0 every request committed to SQLite
+  (about 5.2 ms of a 6 ms draw); under sustained load the slowest percent passed the engine's 50 ms draw
+  timeout and became fallbacks. Only a run of a quarter of an hour or more shows it. 1.1.0 keeps the database
+  off the request path.
+- **The provenance log rotates.** About 830 bytes a draw; the default four files of 256 MiB hold about 1.3
+  million draws, which 12 research streams fill in 2–3 hours. Raise `provenance.keep_files` before a long
+  study, and copy the log before a load test.
+- **Check the live config against the new code before installing** (`qbert0g.cli check-config --config <file>`).
+- **Commands other than `serve` and `check-config` take no `--config`;** set `QBERT0G_CONFIG` instead.
+- **Draw size costs little.** 25,600 conditioned bytes a token ran 1.0% slower than 4,800 at 12 requests in
+  flight, with no fallback token (13 December 2026). With AES-128 and 88 bits discarded, that is 81,920 raw
+  bytes a draw.
+- **The keyed generator gives the same bytes here and in the engine** across numpy versions (7 of 7 vectors).
+- **Look for leftovers before measuring** (`pgrep -af qbert0g`); a scratch daemon once ran for hours.
+- **CI runs the tests on every pull request** (since 14 December 2026). It has no cards, so check anything that
+  touches a device on the box.
+
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
