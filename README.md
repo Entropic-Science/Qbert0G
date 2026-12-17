@@ -461,7 +461,8 @@ What serving the qr-llm-evals research harness taught us (December 2026):
   bytes a draw.
 - **The keyed generator gives the same bytes here and in the engine** across numpy versions (7 of 7 vectors).
 - **Look for leftovers before measuring** (`pgrep -af qbert0g`); a scratch daemon once ran for hours.
-- **This repository has no CI.** Run the tests locally before a merge.
+- **CI runs the tests on every pull request** (since 14 December 2026). It has no cards, so check anything that
+  touches a device on the box.
 
 ## License
 
