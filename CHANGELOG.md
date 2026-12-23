@@ -4,6 +4,19 @@
 
 ### Added
 
+- **Offline fleet structure audit** — `scripts/fleet_audit.py` consumes
+  `record_dump.py` manifests (re-verifying every segment SHA) and runs three
+  lanes the live instrument has no equivalent for: an autocorrelation z
+  battery over ALL lags to `--max-lag` with a Bonferroni threshold over the
+  run, per-segment spectral flatness against the white-theory constant
+  exp(-gamma), and an all-pairs Gram cross-correlation of bit blocks pooled
+  across every dump on the command line. Motivation: a CipherStone
+  QBERT-family source in an external archive was caught dead only by
+  cross-stream Gram correlation (z = 15.4) and within-stream serial
+  structure (lag-1 z = 6.9) — byte-mean statistics served it happily. Exit
+  code 1 on any flag so it can gate a study or CI run. Offline analysis of
+  recorded dumps; does not touch the live path.
+
 - **Every answer names the server's version.** `EntropyResponse` has a new
   field 18, `server_version`, set to this package's version on every answer of
   `GetEntropy` and `StreamEntropy`, the empty answer to `end_of_reply`
