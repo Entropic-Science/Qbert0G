@@ -7,7 +7,8 @@ NOT part of the server import graph: a standalone tool beside
 ``<out>.manifest.jsonl`` (one line per segment: ``utc``, ``file``,
 ``offset``, ``length``, ``sha256``, ``device_id``,
 ``generation_timestamp_ns``). Segment SHAs are re-verified before any
-statistic is computed on a segment.
+statistic is computed on a segment. A manifest line without a ``sha256``
+claim is an input error: unauditable bytes never produce a clean report.
 
 What it adds over ``characterise.py`` / the live ``CoherenceMonitor``:
 
@@ -67,13 +68,19 @@ def load_manifest(manifest_path: str, bin_path: str) -> list[dict]:
             if not line:
                 continue
             m = json.loads(line)
+            sha_claim = m.get("sha256")
+            if not sha_claim:
+                raise ValueError(
+                    f"{manifest_path}: manifest line without a sha256 claim; "
+                    "refusing to audit bytes whose digest was never recorded"
+                )
             segs.append(
                 {
                     "time": m.get("utc"),
                     "device": m.get("device_id"),
                     "off": int(m.get("offset", 0)),
                     "len": int(m.get("length", 0)),
-                    "sha_claim": m.get("sha256"),
+                    "sha_claim": sha_claim,
                     "bin": m.get("file") or bin_path,
                 }
             )
@@ -94,12 +101,11 @@ def segment_bytes(manifest_path: str, seg: dict) -> bytes:
         raise ValueError(
             f"{bin_path}: manifest claims {seg['len']} bytes at {seg['off']}, found {len(data)}"
         )
-    if seg["sha_claim"]:
-        got = hashlib.sha256(data).hexdigest()
-        if got != seg["sha_claim"]:
-            raise ValueError(
-                f"{bin_path}@{seg['off']}: sha mismatch, manifest {seg['sha_claim']} != {got}"
-            )
+    got = hashlib.sha256(data).hexdigest()
+    if got != seg["sha_claim"]:
+        raise ValueError(
+            f"{bin_path}@{seg['off']}: sha mismatch, manifest {seg['sha_claim']} != {got}"
+        )
     return data
 
 
@@ -124,7 +130,11 @@ def spacing_stats(x: np.ndarray, max_lag: int) -> dict:
     tau_max = min(length // 4, max_lag)
     z = acf[1 : tau_max + 1] * math.sqrt(length)
     i = int(np.argmax(np.abs(z)))
-    pb = power[1 : length // 2 + 1]
+    # L2 uses a separate UNPADDED periodogram: the zero-padded FFT above is
+    # only for the ACF, and slicing it to the unpadded length would silently
+    # drop every frequency above 0.25 cycles/byte. Exclude DC and Nyquist.
+    p_un = np.abs(np.fft.rfft(x)) ** 2
+    pb = p_un[1 : length // 2]
     flat = float(np.exp(np.log(np.maximum(pb, 1e-300)).mean()) / pb.mean())
     return {
         "verdict": "ok",
@@ -136,8 +146,13 @@ def spacing_stats(x: np.ndarray, max_lag: int) -> dict:
 
 
 def bonferroni_z(n_tests: int, alpha: float = 0.05) -> float:
-    """Two-sided z threshold with Bonferroni over ``n_tests``."""
-    target = 1.0 - alpha / max(1, n_tests)
+    """Two-sided z threshold with Bonferroni over ``n_tests``.
+
+    The lanes compare *absolute* z scores, i.e. each test is two-tailed, so
+    the Bonferroni budget per tail is ``alpha / (2 * n_tests)``; using
+    ``alpha / n_tests`` here would silently double the false-positive rate.
+    """
+    target = 1.0 - alpha / (2.0 * max(1, n_tests))
     lo, hi = 1.0, 12.0
     for _ in range(200):
         mid = 0.5 * (lo + hi)
@@ -149,28 +164,49 @@ def bonferroni_z(n_tests: int, alpha: float = 0.05) -> float:
 
 
 def bit_blocks(data: bytes, block: int) -> list[np.ndarray]:
-    """Contiguous *block*-byte windows of *data*, each unpacked to +-1 bits."""
-    out = []
+    """Contiguous *block*-byte windows of *data*, each unpacked to +-1 bits.
+
+    Stored as int8: +-1 fits exactly, and the Gram lane casts only bounded
+    tiles to float on the fly (float64 for every bit of every dump would
+    expand a 100 MiB capture ~64x and OOM before any report is written).
+    """
     byte_view = np.frombuffer(data, dtype=np.uint8)
     shifts = np.arange(8)[None, :]
+    lut = np.array([-1, 1], dtype=np.int8)
+    out = []
     for start in range(0, len(byte_view) - block + 1, block):
         bits = (byte_view[start : start + block, None] >> shifts) & 1
-        out.append(np.where(bits.ravel() == 1, 1.0, -1.0))
+        out.append(lut[bits.ravel()])
     return out
 
 
-def gram_flags(x: np.ndarray, n_bits: int, z_threshold: float) -> list[dict]:
-    """L3: |corr| * sqrt(n_bits) for every pair of pooled blocks (off-diagonal)."""
-    gram = (x @ x.T).astype(np.float64)
-    diag = np.sqrt(np.diag(gram))
-    flags = []
-    n = gram.shape[0]
-    for i in range(n):
-        for j in range(i + 1, n):
-            corr = gram[i, j] / (diag[i] * diag[j])
-            z = abs(corr) * math.sqrt(n_bits)
-            if z > z_threshold:
-                flags.append({"i": i, "j": j, "corr": float(corr), "z": float(z)})
+def gram_flags(x: np.ndarray, n_bits: int, z_threshold: float,
+               tile: int = 256) -> list[dict]:
+    """L3: |corr| * sqrt(n_bits) for every pair of pooled blocks (off-diagonal).
+
+    Blocks are +-1 vectors, so each self-dot is exactly ``n_bits`` and the
+    correlation of a pair is just their dot product over ``n_bits``. Row
+    tiles are processed against later row tiles with only the tile pair in
+    float form, so peak memory is O(tile x n_bits), not O(n^2).
+    """
+    n = x.shape[0]
+    corr_thr = z_threshold / math.sqrt(n_bits)
+    dot_thr = corr_thr * n_bits
+    flags: list[dict] = []
+    for a0 in range(0, n, tile):
+        a1 = min(a0 + tile, n)
+        xa = x[a0:a1].astype(np.float32)
+        for b0 in range(a0, n, tile):
+            b1 = min(b0 + tile, n)
+            g = xa @ x[b0:b1].astype(np.float32).T
+            ii, jj = np.where(np.abs(g) > dot_thr)
+            for i, j in zip(ii.tolist(), jj.tolist()):
+                gi, gj = a0 + i, b0 + j
+                if gi >= gj:
+                    continue
+                corr = float(g[i, j]) / n_bits
+                flags.append({"i": gi, "j": gj, "corr": corr,
+                              "z": abs(corr) * math.sqrt(n_bits)})
     return flags
 
 
@@ -202,7 +238,7 @@ def audit(manifests: list[str], *, max_lag: int, block: int) -> dict:
     )
     dead = [r for r in rows if r.get("verdict") not in ("ok",)]
 
-    x = np.stack(blocks) if len(blocks) >= 2 else np.zeros((0, block * 8))
+    x = np.stack(blocks) if len(blocks) >= 2 else np.zeros((0, block * 8), dtype=np.int8)
     # Bonferroni over the pair count for the Gram lane.
     n_pairs = x.shape[0] * (x.shape[0] - 1) // 2 if x.shape[0] >= 2 else 0
     gram_thr = bonferroni_z(n_pairs)
@@ -221,6 +257,10 @@ def audit(manifests: list[str], *, max_lag: int, block: int) -> dict:
             "gram_flags": flags[:20],
             "n_gram_flags": len(flags),
             "sf_white": round(SF_IDEAL, 4),
+            "n_sf_outliers": sum(
+                1 for r in rows
+                if r.get("verdict") == "ok" and abs(r["spec_flat"] - SF_IDEAL) > 0.05
+            ),
             "sf_outliers": [
                 r for r in rows
                 if r.get("verdict") == "ok" and abs(r["spec_flat"] - SF_IDEAL) > 0.05
@@ -251,7 +291,8 @@ def main(argv: list[str] | None = None) -> int:
         json.dump(report, fh, indent=1, default=str)
     print(json.dumps(report["summary"], indent=1, default=str))
     s = report["summary"]
-    flagged = s["n_autocorr_fails"] or s["n_gram_flags"] or s["dead_or_constant"]
+    flagged = (s["n_autocorr_fails"] or s["n_gram_flags"]
+               or s["dead_or_constant"] or s["sf_outliers"])
     return 1 if flagged else 0
 
 

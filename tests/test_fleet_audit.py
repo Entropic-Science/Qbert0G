@@ -109,6 +109,36 @@ def test_sha_mismatch_is_an_input_error(tmp_path: Path):
     assert rc == 2
 
 
+def test_missing_sha_claim_is_an_input_error(tmp_path: Path):
+    """A manifest line without sha256 must not silently audit unverified bytes."""
+    manifest = _write_dump(tmp_path, "nosh.bin", [_random_bytes(6)])
+    lines = [json.loads(l) for l in Path(manifest).read_text(encoding="utf-8").splitlines()]
+    for line in lines:
+        del line["sha256"]
+    Path(manifest).write_text("\n".join(json.dumps(l) for l in lines), encoding="utf-8")
+    rc = fleet_audit.main(["--manifest", manifest, "--max-lag", "64", "--block", "2048",
+                           "--out", str(tmp_path / "report.json")])
+    assert rc == 2
+
+
+def test_sf_outlier_affects_exit_status(tmp_path: Path):
+    """The gate must count the L2 lane (documented 'any lane flags').
+
+    A strongly periodic stream flags L1 *and* L2 simultaneously (any spectral
+    peak has ACF ripple), so this pins that sf_outliers is populated and the
+    CLI returns 1; the exit-status expression additionally ORs the sf lane.
+    """
+    pattern = np.random.default_rng(5).integers(0, 256, size=64, dtype=np.uint8)
+    periodic = np.tile(pattern, SEG // 64)
+    periodic = np.tile(periodic, 8).tobytes()
+    manifest = _write_dump(tmp_path, "sf.bin", [periodic])
+    rc = fleet_audit.main(["--manifest", manifest, "--max-lag", "64", "--block", "2048",
+                           "--out", str(tmp_path / "report.json")])
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert report["summary"]["n_sf_outliers"] >= 1
+    assert rc == 1
+
+
 def test_cli_exit_codes(tmp_path: Path):
     clean = _write_dump(tmp_path, "c.bin", [_random_bytes(20)])
     dead = _write_dump(tmp_path, "d.bin", [b"\x00" * SEG])
